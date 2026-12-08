@@ -4,7 +4,8 @@ description: >-
   Exit Planner. Sets your stop and your target before you enter, so you know
   when to get out. Reads the entry from trader-entry (or a price you give),
   puts the stop at the opening-range midpoint by default (or the range low,
-  your price, a percent, or a multiple of the ATR), rounds it down to the
+  your price, a percent, or a multiple of the ATR; a VWAP reclaim, SMA
+  crossover, FVG retest or pullback entry uses its own stop), rounds it down to the
   cent, and sets the target at 2R (or 1R, or your price). Refuses a stop at or
   above the entry, a target at or below it, or a stop too tight to survive the
   spread, and says why. Writes trader/plan.json for the Time Machine, the
@@ -12,7 +13,7 @@ description: >-
   "where's my stop", "set my stop and target", "plan the exit", "when do I get
   out", "stop loss", "what's my R", "risk reward", or right after
   /trader-entry triggers, before /trader-timemachine.
-argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
+argument-hint: "[--stop or-mid|or-low|setup|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
 ---
 
 # trader-exit
@@ -56,6 +57,7 @@ level`, `--offline FILE` (a saved Yahoo chart JSON for an ATR stop).
 | `price:X` | your price |
 | `pct:X` | X percent under the entry |
 | `atr:K` | K times the 14-bar ATR under the entry, on the session's bars up to the entry bar. With fewer than 14 bars by then it averages all of them and says so |
+| `setup` | the entry signal's own stop reference (`stop_ref` in entry.json): the dip low under VWAP (vwap), the lowest low of the last fast-average bars (sma), the gap's bottom (fvg), the pullback low (pullback). The default for those four setups |
 
 A level setup has no opening range to lean on, so it needs a stop you name.
 
@@ -75,7 +77,8 @@ A level setup has no opening range to lean on, so it needs a stop you name.
 1. Run it right after `/trader-entry` triggers. Before that, `--entry PRICE`
    plans ahead at the level you expect.
 2. Use the default stop for an opening-range breakout unless the user names
-   another. A level setup needs one: ask.
+   another. A vwap, sma, fvg or pullback entry defaults to its own stop
+   reference; say which one it is. A level setup needs one: ask.
 3. Run `exit.py plan --write`. Read back the entry, the stop and its rule,
    the target and its rule, the risk a share, reward:risk and flat by.
 4. If it refuses, say the reason and the fix (a wider stop, a farther

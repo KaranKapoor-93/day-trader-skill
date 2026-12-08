@@ -85,7 +85,9 @@ DEFAULTS = {
 }
 EPS = 1e-9
 FRESH_MINUTES = 15
-SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "oversold bounce"}
+SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "oversold bounce",
+               "level": "close above a level", "vwap": "VWAP reclaim", "sma": "SMA crossover",
+               "fvg": "fair value gap retest", "pullback": "pullback to breakout"}
 
 
 class SizeError(Exception):

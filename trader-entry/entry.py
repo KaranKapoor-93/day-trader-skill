@@ -16,6 +16,28 @@ Setups (v2 plans longs only):
          above the range high. A wick above the high is not a trigger.
   level  the first completed bar that closes above --level (for example a
          20-day high from trader-scanner).
+  vwap   VWAP reclaim. VWAP is the session's volume-weighted average of the
+         typical price (high + low + close) / 3 from 9:30. It triggers on the
+         first completed bar that closes ABOVE VWAP right after a bar that
+         closed at or under it. Stop reference: the lowest low of that dip.
+  sma    SMA crossover. The --fast (9) simple average of closes crosses above
+         the --slow (20) one: the first completed bar where fast > slow after
+         a bar where fast <= slow. The previous session's bars seed the
+         averages, so they are ready at the open. Stop reference: the lowest
+         low of the last --fast bars.
+  fvg    Fair value gap retest. A bullish gap forms when bar 1's high is under
+         bar 3's low (three bars in a row): the gap is bar 1's high to bar 3's
+         low, at least --min-gap-pct (0.05) of the price. It triggers on the
+         first later bar that dips into the gap (low at or under its top) and
+         closes back above its top. A low at or under the gap's bottom fills
+         it and it no longer counts. Stop reference: the gap's bottom.
+  pullback  Pullback to breakout. First a close above the opening-range high
+         (or --level), and a close clear of the zone within --pullback-pct
+         (0.10) of it, so price has left the level. Then the first later bar
+         whose low comes back into that zone and closes above the level. A
+         close back at or under the level is a failed breakout: it waits for
+         a new one. Stop reference: the pullback bar's low (or the level, if
+         lower).
   --min-volume-x X  the trigger bar also needs at least X times the average
          volume of the opening-range bars (the 9:30 bar carries the opening
          auction, so 1.0 is already a high bar).
@@ -69,6 +91,11 @@ SETTLE = 60      # seconds a closed bar may wait for Yahoo's data to catch up
 HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
 DEFAULTS = {"no_entries_before": "09:45", "no_entries_after": "15:30"}
+SIGNAL_SETUPS = ("vwap", "sma", "fvg", "pullback")   # setups that carry their own stop reference
+SETUPS = ("orb", "level") + SIGNAL_SETUPS
+SETUP_NAMES = {"vwap": "VWAP reclaim", "sma": "SMA crossover", "fvg": "fair value gap retest",
+               "pullback": "pullback to breakout"}
+WARMUP_BARS = 200   # previous-session bars kept to seed the sma setup's averages
 EPOCH = datetime.datetime(1970, 1, 1)
 
 NYSE_HOLIDAYS = {
@@ -351,8 +378,10 @@ def offline_file(path, sym):
     return path
 
 
-def get_chart(sym, interval, day=None, offline=None, today=None):
-    """Bars for one ticker, from Yahoo (range=1d for today) or a saved file."""
+def get_chart(sym, interval, day=None, offline=None, today=None, warmup=False):
+    """Bars for one ticker, from Yahoo (range=1d for today) or a saved file.
+    warmup asks for range=5d instead of 1d, so the previous session's bars can
+    seed the sma setup's averages."""
     sym = sym.upper()
     if offline:
         f = offline_file(offline, sym)
@@ -362,7 +391,10 @@ def get_chart(sym, interval, day=None, offline=None, today=None):
             raise EntryError("could not read %s: %s" % (f, e))
     else:
         today = today or to_eastern(utc_now()).date()
-        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval))
+        rng = chart_range(day or today, today, interval)
+        if warmup and rng == "1d":
+            rng = "5d"
+        text = yahoo_get(chart_path(sym, rng, interval))
     ch = parse_chart(text, sym)
     if ch["symbol"] != yahoo_symbol(sym):
         raise EntryError("the chart file holds %s, not %s" % (ch["symbol"], sym))
@@ -406,7 +438,7 @@ def early_cutoff(day, t, close_dt):
 
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
-             min_volume_x=None, cfg=None):
+             min_volume_x=None, cfg=None, fast=9, slow=20, min_gap_pct=0.05, pullback_pct=0.10):
     """Pure function: the setup's status at now_utc from one session's bars."""
     cfg = cfg or dict(DEFAULTS)
     if interval not in INTERVALS:
@@ -414,10 +446,12 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     step = INTERVALS[interval]
     if or_minutes <= 0 or (or_minutes * 60) % step:
         raise EntryError("--or-minutes must be a whole number of %s bars" % interval)
-    if setup not in ("orb", "level"):
-        raise EntryError("--setup is orb or level")
+    if setup not in SETUPS:
+        raise EntryError("--setup is one of %s" % ", ".join(SETUPS))
     if setup == "level" and level is None:
         raise EntryError("--setup level needs --level PRICE (for example a 20-day high)")
+    if setup == "sma" and not (1 <= int(fast) < int(slow)):
+        raise EntryError("--fast must be at least 1 and under --slow (got %s and %s)" % (fast, slow))
     n_or = or_minutes * 60 // step
     local = to_eastern(now_utc)
     day = local.date()
@@ -443,11 +477,14 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     res.update(opens=hm(o), closes=hm(c), early_close=NYSE_EARLY_CLOSE.get(day.isoformat()),
                no_entries_before=hm(before), no_entries_after=hm(cutoff))
 
-    by_slot = {}
+    by_slot, warm = {}, []
     for b in chart["bars"]:
         if b["t"] % step:
             continue                       # Yahoo's live tick (10:49:45) is not a bar
         et = to_eastern(utc_of(b["t"]))
+        if et.date() < day and OPEN <= et.time() < CLOSE:
+            warm.append(b)                 # an earlier session: seeds the sma averages
+            continue
         if et.date() != day or not (open_dt <= et < close_dt):
             continue
         slot = int((et - open_dt).total_seconds()) // step
@@ -485,6 +522,14 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         res["opening_range"] = {"high": r2(max(b["h"] for b in or_bars)), "low": r2(min(b["l"] for b in or_bars)),
                                 "minutes": or_minutes, "bars": len(or_bars), "of": n_or,
                                 "complete": local >= or_end, "avg_volume": int(round(avg_vol))}
+    if setup in SIGNAL_SETUPS:
+        warm.sort(key=lambda b: b["t"])
+        ctx = {"bars": bars, "warm": warm[-WARMUP_BARS:], "before": before, "cutoff": cutoff, "local": local,
+               "close_dt": close_dt, "early": early, "pending": pending, "avg_vol": avg_vol, "n_or": n_or,
+               "or_bars": or_bars, "or_end": or_end, "level": level, "min_volume_x": min_volume_x,
+               "fast": int(fast), "slow": int(slow), "min_gap_pct": float(min_gap_pct),
+               "pullback_pct": float(pullback_pct), "dt": dt}
+        return evaluate_signal(res, setup, ctx)
     if setup == "orb":
         if local < or_end:
             res.update(phase="forming", reason="%d of %d range bars closed; the range is set at %s" % (
@@ -552,6 +597,256 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     return res
 
 
+def _sma(vals, n):
+    return sum(vals[-n:]) / float(n) if len(vals) >= n else None
+
+
+def evaluate_signal(res, setup, ctx):
+    """vwap, sma, fvg and pullback: the first COMPLETED bar inside the entry window
+    that fires the rule. Each sets a stop reference too: the price that proves the
+    signal wrong, which trader-exit uses as the default stop."""
+    bars, before, cutoff, local = ctx["bars"], ctx["before"], ctx["cutoff"], ctx["local"]
+    avg_vol, mvx = ctx["avg_vol"], ctx["min_volume_x"]
+    notes, thin = {}, []
+    res["_notes"] = notes
+
+    def window(b):
+        return before <= b["end"] <= cutoff
+
+    def loud(b):
+        """The volume check, when there is one. A thin bar is noted and skipped."""
+        if not mvx:
+            return True
+        if avg_vol and b["v"] / avg_vol >= mvx:
+            return True
+        thin.append(b)
+        return False
+
+    trig, info, wait, params = None, {}, "", {}
+
+    if setup == "vwap":
+        pv = vol = 0.0
+        prev_under, dip, vw = None, None, None
+        for b in bars:
+            typical = (b["h"] + b["l"] + b["c"]) / 3.0
+            pv += typical * max(b["v"], 0)
+            vol += max(b["v"], 0)
+            vw = pv / vol if vol else typical
+            under = b["c"] <= vw
+            if under:
+                dip = b["l"] if dip is None else min(dip, b["l"])
+                notes[b["slot"]] = "under VWAP $%.2f" % vw
+            else:
+                notes[b["slot"]] = "above VWAP $%.2f" % vw
+                if prev_under:
+                    if window(b) and loud(b):
+                        trig = b
+                        info = {"level": vw, "stop_ref": min(dip, b["l"]), "stop_label": "the low of the dip under VWAP",
+                                "detail": "closed back above VWAP $%.2f after closing under it" % vw}
+                        break
+                    notes[b["slot"]] += ", a reclaim outside the entry window" if not window(b) else ", a reclaim on thin volume"
+                dip = None
+            prev_under = under
+        if not trig and bars:
+            info["level"] = vw
+            c = bars[-1]["c"]
+            res["needs"] = ("a close above VWAP $%.2f" % vw) if c <= vw else (
+                "a dip under VWAP $%.2f, then a close back above" % vw)
+            if c <= vw:
+                wait = "last close $%.2f (%s bar), $%.2f under VWAP $%.2f: waiting for a close back above it" % (
+                    c, short(bars[-1]["et"]), vw - c, vw)
+            else:
+                wait = "last close $%.2f (%s bar) is above VWAP $%.2f: a reclaim needs a close under VWAP first" % (
+                    c, short(bars[-1]["et"]), vw)
+
+    elif setup == "sma":
+        n_f, n_s = ctx["fast"], ctx["slow"]
+        params = {"fast": n_f, "slow": n_s, "warmup_bars": len(ctx["warm"])}
+        closes = [w["c"] for w in ctx["warm"]]
+        lows = [w["l"] for w in ctx["warm"]]
+        prev, f, s = None, None, None
+        for b in bars:
+            closes.append(b["c"])
+            lows.append(b["l"])
+            f, s = _sma(closes, n_f), _sma(closes, n_s)
+            if s is None:
+                notes[b["slot"]] = "averages warming up (%d of %d bars)" % (len(closes), n_s)
+                continue
+            notes[b["slot"]] = "SMA%d $%.2f %s SMA%d $%.2f" % (n_f, f, "above" if f > s else "at or under", n_s, s)
+            if prev and prev[0] <= prev[1] and f > s:
+                if window(b) and loud(b):
+                    trig = b
+                    info = {"level": s, "stop_ref": min(lows[-n_f:]),
+                            "stop_label": "the lowest low of the last %d bars" % n_f,
+                            "detail": "SMA%d $%.2f crossed above SMA%d $%.2f" % (n_f, f, n_s, s)}
+                    break
+                notes[b["slot"]] += ", crossed outside the entry window" if not window(b) else ", crossed on thin volume"
+            prev = (f, s)
+        if not trig:
+            info["level"] = s
+            if s is not None:
+                res["distance_pct"] = r2(100.0 * abs(f - s) / s)    # how far the averages are from crossing
+                res["needs"] = ("SMA%d $%.2f to cross above SMA%d $%.2f" % (n_f, f, n_s, s)) if f <= s else (
+                    "SMA%d to dip under SMA%d $%.2f first" % (n_f, n_s, s))
+            if s is None:
+                wait = "SMA%d needs %d closed bars, %d so far" % (n_s, n_s, len(closes))
+            elif f > s:
+                wait = "SMA%d $%.2f is already above SMA%d $%.2f: a crossover needs it to dip to or under first" % (
+                    n_f, f, n_s, s)
+            else:
+                wait = "SMA%d $%.2f is $%.2f under SMA%d $%.2f: waiting for it to cross above" % (n_f, f, s - f, n_s, s)
+
+    elif setup == "fvg":
+        mg = ctx["min_gap_pct"]
+        params = {"min_gap_pct": mg}
+        gaps = []
+        for j, b in enumerate(bars):
+            hit = None
+            for g in list(gaps):
+                if b["l"] <= g["bottom"]:
+                    gaps.remove(g)                 # traded through: the gap is filled
+                    continue
+                if b["l"] <= g["top"] and b["c"] > g["top"] and (hit is None or g["top"] > hit["top"]):
+                    hit = g
+            if hit:
+                if window(b) and loud(b):
+                    trig = b
+                    info = {"level": hit["top"], "stop_ref": hit["bottom"], "stop_label": "the bottom of the fair value gap",
+                            "gap": {"top": r2(hit["top"]), "bottom": r2(hit["bottom"]), "formed": hit["formed"]},
+                            "detail": "dipped into the gap $%.2f to $%.2f (formed %s) and closed back above it" % (
+                                hit["bottom"], hit["top"], hit["formed"])}
+                    break
+                notes[b["slot"]] = "retested the gap outside the entry window" if not window(b) else \
+                    "retested the gap on thin volume"
+            if j >= 2:
+                a, mid = bars[j - 2], bars[j - 1]
+                if (a["slot"] == b["slot"] - 2 and mid["slot"] == b["slot"] - 1 and a["h"] < b["l"]
+                        and 100.0 * (b["l"] - a["h"]) / b["c"] >= mg):
+                    gaps.append({"top": b["l"], "bottom": a["h"], "formed": ampm(b["end"])})
+                    notes[b["slot"]] = "bullish gap $%.2f to $%.2f formed" % (a["h"], b["l"])
+            if b["slot"] not in notes:
+                notes[b["slot"]] = ("%d open gap%s" % (len(gaps), "" if len(gaps) == 1 else "s")) if gaps else "no open gap"
+        if not trig:
+            if gaps:
+                g = max(gaps, key=lambda x: x["top"])
+                info["level"] = g["top"]
+                res["needs"] = "a dip into the gap $%.2f to $%.2f and a close above $%.2f" % (
+                    g["bottom"], g["top"], g["top"])
+                wait = ("%d open bullish gap%s; the highest is $%.2f to $%.2f (formed %s): waiting for a bar to dip "
+                        "into it and close back above $%.2f" % (len(gaps), "" if len(gaps) == 1 else "s",
+                                                                g["bottom"], g["top"], g["formed"], g["top"]))
+            else:
+                wait = "no open bullish fair value gap of %.2f%% of the price or more yet" % mg
+
+    else:  # pullback
+        if ctx["level"] is not None:
+            lvl, first, name = float(ctx["level"]), 0, "the level"
+        else:
+            if local < ctx["or_end"]:
+                res.update(phase="forming", reason="%d of %d range bars closed; the range is set at %s" % (
+                    len(ctx["or_bars"]), ctx["n_or"], short(ctx["or_end"])))
+                return res
+            if not ctx["or_bars"]:
+                res.update(status="no-data", phase="open", reason="Yahoo sent no bars for the opening range")
+                return res
+            lvl, first, name = max(b["h"] for b in ctx["or_bars"]), ctx["n_or"], "the range high"
+        tol = lvl * (1 + ctx["pullback_pct"] / 100.0)
+        params = {"pullback_pct": ctx["pullback_pct"], "level_from": "range high" if first else "--level"}
+        broke, away, failed = None, False, None
+        for b in bars:
+            if b["slot"] < first:
+                continue
+            if broke is None:
+                if b["c"] > lvl:
+                    broke, away = b, b["c"] > tol
+                    notes[b["slot"]] = "broke out above $%.2f: now waiting for a pullback" % lvl
+                else:
+                    notes[b["slot"]] = "$%.2f under $%.2f" % (lvl - b["c"], lvl)
+                continue
+            if b["c"] <= lvl:
+                broke, away, failed = None, False, b
+                notes[b["slot"]] = "closed back at or under $%.2f: a failed breakout, waiting for a new one" % lvl
+                continue
+            if not away:
+                # still hugging the level: a pullback needs price to leave the zone first
+                away = b["c"] > tol
+                notes[b["slot"]] = "above $%.2f but not clear of it yet" % lvl if not away else \
+                    "cleared $%.2f: now waiting for a pullback" % tol
+                continue
+            if b["l"] <= tol:
+                if window(b) and loud(b):
+                    trig = b
+                    info = {"level": lvl, "stop_ref": min(b["l"], lvl),
+                            "stop_label": "the pullback bar's low or the level, whichever is lower",
+                            "detail": "pulled back to %s $%.2f (low $%.2f) after the %s breakout and closed above it" % (
+                                name, lvl, b["l"], short(broke["et"]))}
+                    break
+                notes[b["slot"]] = "pulled back outside the entry window" if not window(b) else "pulled back on thin volume"
+                continue
+            notes[b["slot"]] = "holding above $%.2f (low $%.2f), no pullback yet" % (lvl, b["l"])
+        info.setdefault("level", lvl)
+        if not trig:
+            if broke and away:
+                res["needs"] = "a pullback to $%.2f-$%.2f that closes above $%.2f" % (lvl, tol, lvl)
+            elif broke:
+                res["needs"] = "a close above $%.2f (clear of the level), then a pullback" % tol
+            else:
+                res["needs"] = "a close above $%.2f, then a pullback" % lvl
+            if broke:
+                wait = ("broke out at %s ($%.2f); waiting for a pullback to within %.2f%% of %s $%.2f that closes "
+                        "above it (last low $%.2f)" % (ampm(broke["end"]), broke["c"], ctx["pullback_pct"], name, lvl,
+                                                       bars[-1]["l"]))
+            elif failed:
+                wait = ("the last breakout failed (the %s bar closed back at or under %s $%.2f); last close $%.2f: "
+                        "waiting for a new close above it, then the pullback" % (short(failed["et"]), name, lvl,
+                                                                                 bars[-1]["c"]))
+            elif bars:
+                wait = "no close above %s $%.2f yet (last close $%.2f): the breakout comes first, then the pullback" % (
+                    name, lvl, bars[-1]["c"])
+
+    lvl = info.get("level")
+    res["level"] = r2(lvl)
+    res["setup_params"] = params
+    last = bars[-1] if bars else None
+    if last:
+        res["last"] = {"bar_start": hm(last["et"]), "close": r2(last["c"]),
+                       "vs_level_pct": r2(100.0 * (last["c"] / lvl - 1)) if lvl else None}
+    if trig:
+        vx = (trig["v"] / avg_vol) if avg_vol else None
+        res.update(status="triggered", phase="open" if local < ctx["close_dt"] else "after-close",
+                   reason="the %s bar %s" % (short(trig["et"]), info["detail"]))
+        res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
+                          "bar_index": trig["slot"], "price": r2(trig["c"]), "close": trig["c"],
+                          "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(100.0 * (trig["c"] / lvl - 1)),
+                          "detail": info["detail"]}
+        res["stop_ref"] = r2(info["stop_ref"])
+        res["stop_ref_label"] = info["stop_label"]
+        if info.get("gap"):
+            res["gap"] = info["gap"]
+        res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
+        dt = ctx["dt"]
+        if dt and utc_of(dt) < eastern_to_utc(trig["end"]):
+            res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a cent or two"
+                                % to_eastern(utc_of(dt)).strftime("%H:%M:%S"))
+        return res
+    if not bars:
+        res.update(status="no-data", phase="open", reason="Yahoo sent no bars for %s yet" % res["date"])
+        return res
+    pending = ctx["pending"]
+    if local >= cutoff and not (pending and pending["end"] <= cutoff):
+        res.update(status="expired", phase="after-close" if local >= ctx["close_dt"] else "after-cutoff",
+                   reason="no %s by %s, the last time for a new entry%s" % (
+                       SETUP_NAMES[setup], short(cutoff), " (1:00 p.m. early close today)" if ctx["early"] else ""))
+        return res
+    res["phase"] = "open"
+    if last in thin and avg_vol:
+        res["reason"] = "the %s bar fired the %s rule but on %.2fx the range's volume, under your %.2fx" % (
+            short(last["et"]), SETUP_NAMES[setup], last["v"] / avg_vol, mvx)
+    else:
+        res["reason"] = wait
+    return res
+
+
 def public(res):
     """The result without the internal bar list, ready for JSON."""
     return {k: v for k, v in res.items() if not k.startswith("_")}
@@ -561,12 +856,20 @@ def entry_doc(res, now_utc):
     """trader/entry.json, the contract shape (plus a plain-words reason)."""
     t = res.get("trigger") or {}
     orr = res.get("opening_range")
-    return {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
-            "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
-            "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
-            "interval": res["interval"],
-            "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    doc = {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
+           "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
+           "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
+           "interval": res["interval"],
+           "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
+           "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    if res["setup"] in SIGNAL_SETUPS:
+        doc["setup_params"] = res.get("setup_params") or {}
+        if res.get("stop_ref") is not None:
+            doc["stop_ref"] = res["stop_ref"]               # trader-exit's default stop for this setup
+            doc["stop_ref_label"] = res.get("stop_ref_label")
+        if res.get("gap"):
+            doc["gap"] = res["gap"]
+    return doc
 
 
 def write_json(path, doc):
@@ -588,6 +891,16 @@ SHORT = {"pre-open": "not open", "forming": "forming", "closed": "closed"}
 def setup_name(res):
     if res["setup"] == "orb":
         return "opening-range breakout (%d-minute range)" % res["or_minutes"]
+    if res["setup"] == "sma":
+        p = res.get("setup_params") or {}
+        return "SMA crossover (SMA%s over SMA%s)" % (p.get("fast", 9), p.get("slow", 20))
+    if res["setup"] == "fvg":
+        return "fair value gap retest"
+    if res["setup"] == "pullback":
+        frm = (res.get("setup_params") or {}).get("level_from")
+        return "pullback to breakout (%s)" % ("the range high" if frm != "--level" else "your level")
+    if res["setup"] in SETUP_NAMES:
+        return SETUP_NAMES[res["setup"]]
     return "close above $%.2f" % res["level"] if res["level"] is not None else "close above a level"
 
 
@@ -609,7 +922,15 @@ def describe(res):
             "" if orr["complete"] else ", still forming"))
     label = PHASE_LABEL.get(res["phase"]) or LABEL.get(res["status"], res["status"].upper())
     t = res.get("trigger")
-    if t:
+    if t and res["setup"] in SIGNAL_SETUPS:
+        out.append("TRIGGERED %s at $%.2f: the %s bar (bar %d) %s%s." % (
+            t["time"], t["price"], short(datetime.datetime.strptime(t["bar_start"], "%H:%M")), t["bar_index"],
+            t["detail"],
+            (", %.2fx the range's volume" % t["volume_x"]) if res.get("min_volume_x") and t.get("volume_x") else ""))
+        if res.get("stop_ref") is not None:
+            out.append("Stop reference: $%.2f, %s ($%.2f a share under the entry). /trader-exit uses it by default." % (
+                res["stop_ref"], res["stop_ref_label"], t["price"] - res["stop_ref"]))
+    elif t:
         out.append("TRIGGERED %s at $%.2f: the %s bar (bar %d) closed above %s $%.2f (%+.2f%%%s)." % (
             t["time"], t["price"], short(datetime.datetime.strptime(t["bar_start"], "%H:%M")), t["bar_index"],
             "the range high" if res["setup"] == "orb" else "the level", res["level"], t["pct_over"],
@@ -654,6 +975,12 @@ def bar_line(b, res):
     lvl = res.get("level")
     t = res.get("trigger")
     n_or = orr.get("of") or 0
+    if res["setup"] in SIGNAL_SETUPS:
+        if t and t["bar_index"] == b["slot"]:
+            note = "TRIGGERED: %s. Get in now if you take it: %s, $%.2f" % (t["detail"], t["time"], t["price"])
+        else:
+            note = (res.get("_notes") or {}).get(b["slot"], "")
+        return "%5s bar  closed $%.2f  %s" % (start, b["c"], note)
     if res["setup"] == "orb" and b["slot"] < n_or:
         seen = [x for x in res["_bars"] if x["slot"] <= b["slot"]]
         note = "range so far $%.2f to $%.2f" % (min(x["l"] for x in seen), max(x["h"] for x in seen))
@@ -784,14 +1111,19 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
 def _opts(a, cfg):
     if a.side in ("sell", "short"):
         raise EntryError("v2 plans longs only: no short entries. Watch for a buy (--side buy) instead.")
-    if a.setup == "orb" and a.level is not None:
-        raise EntryError("--level is for --setup level (an orb's level is its range high)")
+    if a.level is not None and a.setup not in ("level", "pullback"):
+        raise EntryError("--level is for --setup level or pullback (an orb's level is its range high)")
     if a.min_volume_x is not None and a.min_volume_x <= 0:
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
+    if a.min_gap_pct < 0:
+        raise EntryError("--min-gap-pct can not be negative")
+    if a.pullback_pct < 0:
+        raise EntryError("--pullback-pct can not be negative")
     return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
-            "min_volume_x": a.min_volume_x, "cfg": cfg}
+            "min_volume_x": a.min_volume_x, "cfg": cfg, "fast": a.fast, "slow": a.slow,
+            "min_gap_pct": a.min_gap_pct, "pullback_pct": a.pullback_pct}
 
 
 def _load(a, sym, now):
@@ -801,7 +1133,7 @@ def _load(a, sym, now):
         ch = get_chart(sym, a.interval, offline=a.offline)
         return ch, (utc_of(ch["data_time"]) if ch.get("data_time") else utc_now())
     now = now or utc_now()
-    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today), now
+    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, warmup=a.setup == "sma"), now
 
 
 def cmd_check(a):
@@ -839,7 +1171,7 @@ def cmd_watch(a):
     real_today = to_eastern(utc_now()).date()
 
     def provider(now):
-        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today)
+        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, warmup=a.setup == "sma")
 
     until = None
     if a.until:
@@ -911,15 +1243,277 @@ def cmd_watchlist(a):
     return 0 if any(r and r["status"] == "triggered" for _, r, _ in rows) else 1
 
 
+RANK = {"fresh": 0, "waiting": 1, "stale": 2, "broken": 3, "expired": 4, "no-data": 5}
+
+
+def compare_rows(chart, now, cfg, level=None, or_minutes=15, interval="5m", min_volume_x=None,
+                 fast=9, slow=20, min_gap_pct=0.05, pullback_pct=0.10, fresh=10):
+    """Every setup on the same bars, sorted most actionable first. A row's state:
+    fresh (triggered within `fresh` minutes, never traded down to its stop since),
+    waiting, stale (triggered earlier, never traded down to its stop since), broken
+    (a bar since the trigger traded at or under the stop: a stop order would have
+    filled), expired or no-data."""
+    setups = ["orb", "vwap", "sma", "fvg", "pullback"] + (["level"] if level is not None else [])
+    rows = []
+    for s in setups:
+        res = evaluate(chart, now, setup=s, or_minutes=or_minutes, interval=interval, min_volume_x=min_volume_x,
+                       cfg=cfg, fast=fast, slow=slow, min_gap_pct=min_gap_pct, pullback_pct=pullback_pct,
+                       level=level if s in ("level",) else None)
+        orr = res.get("opening_range")
+        stop, label = res.get("stop_ref"), res.get("stop_ref_label")
+        if s == "orb" and orr and orr.get("complete"):
+            stop, label = r2((orr["high"] + orr["low"]) / 2.0), "the opening-range midpoint"
+        last = (res.get("last") or {}).get("close")
+        t = res.get("trigger")
+        hit = None   # the first bar after the trigger that traded at or under the stop: a stop order fills there
+        if t and stop is not None:
+            hit = next((b for b in res["_bars"] if b["slot"] > t["bar_index"] and b["l"] <= stop), None)
+        if res["status"] == "triggered":
+            if hit is not None or (stop is not None and last is not None and last <= stop):
+                state = "broken"
+            elif res.get("minutes_since", 0) <= fresh:
+                state = "fresh"
+            else:
+                state = "stale"
+        elif res["status"] == "waiting" and res["phase"] in ("open", "forming"):
+            state = "waiting"
+        else:
+            state = res["status"] if res["status"] in RANK else "no-data"
+        risk = r2(last - stop) if (state != "broken" and stop is not None and last is not None and last > stop) else None
+        vs = (res.get("last") or {}).get("vs_level_pct")
+        dist = res.get("distance_pct") if res.get("distance_pct") is not None else (abs(vs) if vs is not None else None)
+        needs = res.get("needs") or ("a close above $%.2f" % res["level"] if res.get("level") is not None else None)
+        rows.append({"setup": s, "name": setup_name(res), "state": state, "status": res["status"],
+                     "trigger_time": t["time"] if t else None, "trigger_price": t["price"] if t else None,
+                     "minutes_since": res.get("minutes_since") if t else None, "last": last,
+                     "level": res.get("level"), "vs_level_pct": (res.get("last") or {}).get("vs_level_pct"),
+                     "stop_ref": stop, "stop_label": label, "risk_now": risk,
+                     "risk_now_pct": r2(100.0 * risk / last) if risk else None, "reason": res.get("reason"),
+                     "distance_pct": r2(dist) if state == "waiting" and dist is not None else None,
+                     "needs": needs if state == "waiting" else None,
+                     "too_tight": bool(risk) and 100.0 * risk / last < 0.05,
+                     "stopped_at": ampm(hit["end"]) if hit else None, "stopped_low": r2(hit["l"]) if hit else None,
+                     "_res": res})
+
+    rows.sort(key=_row_key)
+    return rows
+
+
+def _row_key(r):
+    """fresh first (newest first), then waiting (closest to firing first), then the rest."""
+    near = r["distance_pct"] if r.get("distance_pct") is not None else 999.0
+    return (RANK.get(r["state"], 9), near if r["state"] == "waiting" else (r["minutes_since"] or 0))
+
+
+def _compare_symbols(a):
+    if a.symbol and (a.watchlist or a.symbols):
+        raise EntryError("give one ticker, or --watchlist / --symbols, not both")
+    if a.symbol:
+        return [a.symbol.upper()]
+    if a.symbols:
+        out = [s.strip().upper() for s in re.split(r"[,\s]+", a.symbols) if s.strip()]
+    else:
+        path = a.watchlist or "trader/watchlist.json"
+        if not os.path.exists(path):
+            raise EntryError("no watchlist at %s: run /trader-scanner first, or pass a ticker" % path)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                doc = json.loads(text)
+            except ValueError as e:
+                raise EntryError("%s is not valid JSON: %s" % (path, e))
+            items = doc.get("hits", []) if isinstance(doc, dict) else doc
+            out = [str(x.get("symbol") if isinstance(x, dict) else x).upper() for x in items if x]
+        else:
+            out = [ln.split("|")[0].strip().upper() for ln in text.splitlines()
+                   if ln.strip() and not ln.strip().startswith("#")]
+    seen = []
+    for s in out:
+        if s and s not in seen:
+            seen.append(s)
+    if not seen:
+        raise EntryError("no tickers to compare")
+    return seen
+
+
+def cmd_compare_many(a, syms, cfg):
+    """compare over a list: every setup on every ticker, keeping the states asked
+    for (fresh and waiting by default) and waiting rows within --near percent."""
+    states = [s.strip() for s in (a.states or "fresh,waiting").split(",") if s.strip()]
+    bad = [s for s in states if s not in RANK]
+    if bad:
+        raise EntryError("--states takes %s (got %s)" % (", ".join(RANK), ", ".join(bad)))
+    if a.offline and not os.path.isdir(a.offline):
+        raise EntryError("compare over a list with --offline wants a folder of <TICKER>.json files")
+    now0 = parse_now(a.now) if a.now else None
+    real_today = to_eastern(utc_now()).date()
+    keep, errors, scanned = [], [], 0
+    for i, sym in enumerate(syms):
+        try:
+            if i and not a.offline:
+                _sleep(PAUSE)
+            if a.offline and now0 is None:
+                chart = get_chart(sym, a.interval, offline=a.offline)
+                now = utc_of(chart["data_time"]) if chart.get("data_time") else utc_now()
+            else:
+                now = now0 or utc_now()
+                chart = get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, warmup=True)
+            rows = compare_rows(chart, now, cfg, level=a.level, or_minutes=a.or_minutes, interval=a.interval,
+                                min_volume_x=a.min_volume_x, fast=a.fast, slow=a.slow, min_gap_pct=a.min_gap_pct,
+                                pullback_pct=a.pullback_pct, fresh=a.fresh)
+            scanned += 1
+        except EntryError as e:
+            errors.append((sym, str(e)))
+            continue
+        for r in rows:
+            if r["state"] not in states:
+                continue
+            if r["state"] == "waiting" and a.near is not None and (
+                    r["distance_pct"] is None or r["distance_pct"] > a.near):
+                continue
+            r["symbol"] = sym
+            keep.append(r)
+        if not a.json and not a.quiet and (i + 1) % 25 == 0:
+            print("  %d of %d tickers checked..." % (i + 1, len(syms)), file=sys.stderr, flush=True)
+
+    keep.sort(key=_row_key)
+    when = to_eastern(now0 or utc_now()).strftime("%Y-%m-%d %H:%M")
+    if a.write:
+        fresh = next((r for r in keep if r["state"] == "fresh" and not r["too_tight"]), None)
+        if fresh:
+            write_json(a.write, entry_doc(fresh["_res"], now0 or utc_now()))
+    if a.json:
+        print(json.dumps({"now": when, "tickers": len(syms), "checked": scanned, "states": states, "near_pct": a.near,
+                          "rows": [{k: v for k, v in r.items() if not k.startswith("_")} for r in keep],
+                          "errors": [{"symbol": s, "error": e} for s, e in errors]}, indent=2))
+        return 0 if keep else 1
+    print("Every setup on %d of %d tickers, %s ET, 5-minute bars (Yahoo, free, can lag)." % (scanned, len(syms), when))
+    print("Kept: %s%s. Fresh = triggered in the last %d minutes, stop never touched since." % (
+        " and ".join(states), (", waiting only within %.2f%% of its level" % a.near) if a.near is not None and
+        "waiting" in states else "", a.fresh))
+    print("")
+    print("%-6s %-9s %-8s %-9s %-9s %-9s %-9s %-15s %s" % ("SYMBOL", "SETUP", "STATE", "TRIGGER", "AT", "LAST",
+                                                          "STOP", "RISK NOW", "NOTE"))
+    for r in keep[:a.show]:
+        risk = ("$%.2f %.2f%%" % (r["risk_now"], r["risk_now_pct"])) if r["risk_now"] else "-"
+        if r["state"] == "fresh":
+            where = "stop: %s" % r["stop_label"]
+            if r["too_tight"]:
+                where = "TOO TIGHT: risk under 0.05%% of the price, /trader-exit refuses it (%s)" % r["stop_label"]
+        elif r["state"] == "waiting":
+            where = "%.2f%% away; needs %s" % (r["distance_pct"], r["needs"]) if r["distance_pct"] is not None and \
+                r["needs"] else (r["reason"] or "")
+        else:
+            where = r["reason"] or ""
+        print("%-6s %-9s %-8s %-9s %-9s %-9s %-9s %-15s %s" % (
+            r["symbol"], r["setup"], r["state"], r["trigger_time"] or "-",
+            ("$%.2f" % r["trigger_price"]) if r["trigger_price"] else "-",
+            ("$%.2f" % r["last"]) if r["last"] is not None else "-",
+            ("$%.2f" % r["stop_ref"]) if r["stop_ref"] is not None else "-", risk, where))
+    if len(keep) > a.show:
+        print("... and %d more (--show N, or --json for all)." % (len(keep) - a.show))
+    if not keep:
+        print("(none)")
+    for s, e in errors:
+        print("%s: could not check (%s)" % (s, e))
+    print("")
+    n_fresh = sum(1 for r in keep if r["state"] == "fresh")
+    print("%d fresh, %d waiting. Pick one, then: entry.py check TICKER --setup SETUP --write, and /trader-exit." % (
+        n_fresh, sum(1 for r in keep if r["state"] == "waiting")))
+    wrote = next((r for r in keep if r["state"] == "fresh" and not r["too_tight"]), None)
+    if a.write and wrote:
+        print("Wrote the freshest usable signal (%s %s) to %s." % (wrote["symbol"], wrote["setup"], a.write))
+    print("A list of signals, not a list of buys. Nothing was placed.")
+    return 0 if keep else 1
+
+
+def cmd_compare(a):
+    cfg = read_config(a.config)
+    if a.side in ("sell", "short"):
+        raise EntryError("v2 plans longs only: no short entries.")
+    if a.fast < 1 or a.fast >= a.slow:
+        raise EntryError("--fast must be at least 1 and under --slow")
+    syms = _compare_symbols(a)
+    if len(syms) > 1 or a.watchlist or a.symbols:
+        return cmd_compare_many(a, syms, cfg)
+    sym = syms[0]
+    now = parse_now(a.now) if a.now else None
+    real_today = to_eastern(utc_now()).date()
+    if a.offline and now is None:
+        chart = get_chart(sym, a.interval, offline=a.offline)
+        now = utc_of(chart["data_time"]) if chart.get("data_time") else utc_now()
+    else:
+        now = now or utc_now()
+        chart = get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, warmup=True)
+    rows = compare_rows(chart, now, cfg, level=a.level, or_minutes=a.or_minutes, interval=a.interval,
+                        min_volume_x=a.min_volume_x, fast=a.fast, slow=a.slow, min_gap_pct=a.min_gap_pct,
+                        pullback_pct=a.pullback_pct, fresh=a.fresh)
+    best = next((r for r in rows if r["state"] == "fresh" and not r["too_tight"]), None)
+    if a.write and best:
+        write_json(a.write, entry_doc(best["_res"], now))
+    if a.json:
+        print(json.dumps({"symbol": sym, "now": to_eastern(now).strftime("%Y-%m-%d %H:%M:%S"), "fresh_minutes": a.fresh,
+                          "rows": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows],
+                          "best": best["setup"] if best else None}, indent=2))
+        return 0 if best else 1
+    head = describe(rows[0]["_res"])[0].split("  ")
+    print("%s  %s  every setup on %s bars (Yahoo, free, can lag)" % (
+        sym, head[1] if len(head) > 1 else "", "5-minute" if a.interval == "5m" else "1-minute"))
+    last = next((r["last"] for r in rows if r["last"] is not None), None)
+    if last is not None:
+        print("Last close $%.2f. Fresh = triggered in the last %d minutes and never traded down to its stop since. "
+              "Risk now = last close minus the stop." % (last, a.fresh))
+    print("")
+    print("%-9s %-8s %-9s %-9s %-7s %-9s %-15s %s" % ("SETUP", "STATE", "TRIGGER", "AT", "AGO", "STOP", "RISK NOW",
+                                                     "WHERE IT STANDS"))
+    for r in rows:
+        ago = ("%dm" % r["minutes_since"]) if r["minutes_since"] is not None else "-"
+        risk = ("$%.2f %.2f%%" % (r["risk_now"], r["risk_now_pct"])) if r["risk_now"] else "-"
+        if r["state"] == "waiting" or not r["trigger_time"]:
+            where = r["reason"] or ""
+        elif r["state"] == "broken" and r["stopped_at"]:
+            where = "stopped out: the bar ending %s traded down to $%.2f" % (r["stopped_at"], r["stopped_low"])
+        elif r["state"] == "broken":
+            where = "last close $%.2f is at or under the stop: the signal failed" % r["last"]
+        else:
+            where = "stop: %s" % (r["stop_label"] or "-")
+        print("%-9s %-8s %-9s %-9s %-7s %-9s %-15s %s" % (
+            r["setup"], r["state"], r["trigger_time"] or "-",
+            ("$%.2f" % r["trigger_price"]) if r["trigger_price"] else "-", ago,
+            ("$%.2f" % r["stop_ref"]) if r["stop_ref"] is not None else "-", risk, where))
+    print("")
+    if best:
+        print("Freshest signal: %s, %s at $%.2f, stop $%.2f (%s), $%.2f a share at risk from the last close." % (
+            best["name"], best["trigger_time"], best["trigger_price"], best["stop_ref"], best["stop_label"],
+            best["risk_now"]))
+        if a.write:
+            print("Wrote %s. Next: /trader-exit (exit.py plan --from %s)." % (a.write, a.write))
+        else:
+            print("Save it with --write, then /trader-exit.")
+    else:
+        w = next((r for r in rows if r["state"] == "waiting"), None)
+        print("Nothing fresh." + (" Closest to firing: %s (%s)." % (w["name"], w["reason"]) if w else ""))
+    print("A signal is information, not a recommendation. Nothing was placed.")
+    return 0 if best else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Entry Timer (trader-entry): watches a setup bar by bar.")
     sub = ap.add_subparsers(dest="cmd")
 
     def common(p):
-        p.add_argument("--setup", choices=["orb", "level"], default="orb")
+        p.add_argument("--setup", choices=list(SETUPS), default="orb")
         p.add_argument("--or-minutes", type=int, default=15, help="opening range length (default 15)")
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
-        p.add_argument("--level", type=float, help="the price to close above (--setup level)")
+        p.add_argument("--level", type=float,
+                       help="the price to close above (--setup level), or the breakout level (--setup pullback)")
+        p.add_argument("--fast", type=int, default=9, help="sma: the fast average, in bars (default 9)")
+        p.add_argument("--slow", type=int, default=20, help="sma: the slow average, in bars (default 20)")
+        p.add_argument("--min-gap-pct", type=float, default=0.05,
+                       help="fvg: the smallest gap, as a percent of the price (default 0.05)")
+        p.add_argument("--pullback-pct", type=float, default=0.10,
+                       help="pullback: how close to the level the low must come, in percent (default 0.10)")
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
         p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
@@ -942,12 +1536,28 @@ def main(argv=None):
     common(p)
     p.add_argument("--watchlist", default="trader/watchlist.json")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("compare", help="every setup on one ticker (or a watchlist), most actionable first")
+    p.add_argument("symbol", nargs="?")
+    common(p)
+    p.add_argument("--watchlist", nargs="?", const="trader/watchlist.json", metavar="PATH",
+                   help="every ticker in a watchlist.json or a text list (default trader/watchlist.json)")
+    p.add_argument("--symbols", help="comma-separated tickers")
+    p.add_argument("--states", help="with a list: states to keep (default fresh,waiting)")
+    p.add_argument("--near", type=float, default=0.5,
+                   help="with a list: keep a waiting row only within this percent of its level (default 0.5)")
+    p.add_argument("--show", type=int, default=50, help="with a list: rows to print (default 50)")
+    p.add_argument("--quiet", action="store_true", help="no progress lines")
+    p.add_argument("--fresh", type=int, default=10, help="minutes a trigger counts as fresh (default 10)")
+    p.add_argument("--write", nargs="?", const="trader/entry.json", metavar="PATH",
+                   help="save the freshest signal (default trader/entry.json)")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"check": cmd_check, "watch": cmd_watch, "watchlist": cmd_watchlist}[a.cmd](a)
+        return {"check": cmd_check, "watch": cmd_watch, "watchlist": cmd_watchlist,
+                "compare": cmd_compare}[a.cmd](a)
     except EntryError as e:
         print("entry.py: %s" % e, file=sys.stderr)
         return 1

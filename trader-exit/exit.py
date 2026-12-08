@@ -18,6 +18,10 @@ Stops (a long's stop rounds DOWN to the cent, away from the entry):
   atr:K      K times the 14-bar ATR under the entry, on the session's bars up
              to the entry bar (--offline FILE or Yahoo). With fewer than 14
              bars by then it averages all of them and says so.
+  setup      the entry signal's own stop reference ("stop_ref" in entry.json):
+             the low of the dip under VWAP (vwap), the lowest low of the last
+             fast-average bars (sma), the gap's bottom (fvg), the pullback
+             bar's low (pullback). The default for those four setups.
   A level setup has no opening-range default: give a stop.
 
 Targets (round half up to the cent):
@@ -60,6 +64,9 @@ MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the
 CENT = Decimal("0.01")
 EPOCH = datetime.datetime(1970, 1, 1)
 NOTE = "A stop is a plan, not a guarantee: a gap or a fast market can fill past it."
+SIGNAL_SETUPS = ("vwap", "sma", "fvg", "pullback")   # trader-entry setups that carry a stop_ref
+SETUP_WORDS = {"orb": "opening-range breakout", "level": "close above a level", "vwap": "VWAP reclaim",
+               "sma": "SMA crossover", "fvg": "fair value gap retest", "pullback": "pullback to breakout"}
 
 NYSE_HOLIDAYS = {
     "2026-01-01": "New Year's Day",
@@ -237,9 +244,11 @@ def parse_stop(text):
         return "or_mid", None
     if t in ("or-low", "or_low", "low"):
         return "or_low", None
+    if t in ("setup", "signal", "stop-ref", "stop_ref"):
+        return "setup", None
     m = re.match(r"^(price|pct|atr):\s*\$?([0-9][0-9,]*\.?[0-9]*)$", t)
     if not m:
-        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K (got %r)" % text)
+        raise PlanError("--stop is or-mid, or-low, setup, price:X, pct:X or atr:K (got %r)" % text)
     kind, val = m.group(1), D(m.group(2), "--stop")
     if val <= 0:
         raise PlanError("--stop %s needs a number above 0" % kind)
@@ -268,7 +277,7 @@ def r_label(r):
 
 
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None):
+            atr=None, atr_bars=None, stop_ref=None, stop_ref_label=None):
     """The stop, the target and the risk, in exact cents. Raises PlanError with the reason."""
     e = cents(entry)
     if e <= 0:
@@ -286,6 +295,12 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
             detail = "(%s + %s) / 2 = $%s" % (money(oh), money(ol), num(raw))
         else:
             raw, label = ol, "opening-range low"
+    elif stop_rule == "setup":
+        if stop_ref is None:
+            raise PlanError("a setup stop needs the entry signal's stop reference (stop_ref in entry.json, "
+                            "from a vwap, sma, fvg or pullback entry): give --stop price:X, pct:X or atr:K instead")
+        raw = D(stop_ref, "stop_ref")
+        label = "the setup's stop: %s" % (stop_ref_label or "the signal's stop reference")
     elif stop_rule == "price":
         raw, label = stop_param, "your price"
     elif stop_rule == "pct":
@@ -537,7 +552,8 @@ def gather(a):
             raise PlanError("give both --or-high and --or-low, or neither")
         info = {"symbol": a.symbol.upper(), "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
-                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags"}
+                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags",
+                "stop_ref": None, "stop_ref_label": None}
     else:
         path = a.from_path or "trader/entry.json"
         doc = read_json(path, "entry (run /trader-entry first, or give --symbol and --entry)")
@@ -554,7 +570,8 @@ def gather(a):
                 "interval": a.interval or doc.get("interval") or "5m",
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
-                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path}
+                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path,
+                "stop_ref": doc.get("stop_ref"), "stop_ref_label": doc.get("stop_ref_label")}
         if not info["symbol"] or info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
     if info["interval"] not in INTERVALS:
@@ -567,10 +584,13 @@ def build_plan(a, now_utc):
     cfg = read_config(a.config)
     stop_text = a.stop
     if not stop_text:
-        if info["setup"] != "orb":
+        if info["setup"] in SIGNAL_SETUPS and info.get("stop_ref") is not None:
+            stop_text = "setup"
+        elif info["setup"] != "orb":
             raise PlanError("a %s setup has no opening-range stop to default to: give --stop price:X, pct:X or atr:K"
                             % info["setup"])
-        stop_text = "or-mid"
+        else:
+            stop_text = "or-mid"
     stop_rule, stop_param = parse_stop(stop_text)
     target_rule, target_param = parse_target(a.target or "2R")
     day = None
@@ -591,7 +611,7 @@ def build_plan(a, now_utc):
                             % (info["interval"], info["symbol"], day, len(bars)))
         atr, atr_n = atr_of(bars)
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n)
+                atr, atr_n, info.get("stop_ref"), info.get("stop_ref_label"))
     flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
@@ -626,7 +646,7 @@ def build_plan(a, now_utc):
 
 def describe(plan):
     day = datetime.date.fromisoformat(plan["date"])
-    setup = {"orb": "opening-range breakout", "level": "close above a level"}.get(plan["setup"], plan["setup"])
+    setup = SETUP_WORDS.get(plan["setup"], plan["setup"])
     e = D(plan["entry"])
     risk = D(plan["risk_per_share"])
     pct = (risk / e * 100).quantize(CENT, rounding=ROUND_HALF_UP)
@@ -701,13 +721,14 @@ def main(argv=None):
     p.add_argument("--or-high", type=float)
     p.add_argument("--or-low", type=float)
     p.add_argument("--or-minutes", type=int, default=15)
-    p.add_argument("--setup", choices=["orb", "level"])
+    p.add_argument("--setup", choices=["orb", "level"] + list(SIGNAL_SETUPS))
     p.add_argument("--date", help="session date YYYY-MM-DD (default: the entry's, or today)")
     p.add_argument("--time", help="entry time, e.g. 10:15 AM")
     p.add_argument("--entry-bar", type=int)
     p.add_argument("--interval", choices=["5m", "1m"])
     p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
-    p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
+    p.add_argument("--stop", help="or-mid (orb default), or-low, setup (vwap/sma/fvg/pullback default), "
+                                  "price:X, pct:X, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM New York (default: config flat_by, 15:55)")
     p.add_argument("--config", default="trader/config.json")

@@ -5,14 +5,18 @@ description: >-
   Reads free Yahoo 1-minute or 5-minute bars, builds the opening range (the
   first 15 minutes by default) and calls the entry on the first completed bar
   that CLOSES above the range high, or above a level you give it (like a
-  20-day high from the scanner), with an optional volume check. Says waiting
+  20-day high from the scanner), with an optional volume check. Also times a
+  VWAP reclaim, an SMA crossover (9 over 20 by default), a fair value gap
+  (FVG) retest and a pullback to the breakout, each with its own stop
+  reference for /trader-exit. Says waiting
   and how far, triggered with the time and the price, expired, or not open
   yet, and writes trader/entry.json for /trader-exit. Long side only. It never
   places an order. Use when the user says "tell me when to get in", "watch
   TSLA", "has it broken out", "did it break the opening range", "entry
-  signal", "time my entry", "check my watchlist", or after /trader-scanner
-  and /trader-news, before /trader-exit.
-argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m]"
+  signal", "time my entry", "check my watchlist", "VWAP reclaim", "moving
+  average cross", "fair value gap", "FVG", "pullback entry", "retest of the
+  breakout", or after /trader-scanner and /trader-news, before /trader-exit.
+argument-hint: "[TICKER] [--setup orb|level|vwap|sma|fvg|pullback] [--interval 5m|1m]"
 ---
 
 # trader-entry
@@ -33,6 +37,40 @@ python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --setup level --level 371.20
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --interval 1m --min-volume-x 1.5
 python3 "${CLAUDE_SKILL_DIR}/entry.py" watch TSLA --until 15:30    # one line per closed bar, stops on the trigger
 python3 "${CLAUDE_SKILL_DIR}/entry.py" watchlist                   # every hit in trader/watchlist.json
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check SPY --setup vwap      # VWAP reclaim
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check SPY --setup sma --fast 9 --slow 20
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check SPY --setup fvg --min-gap-pct 0.05
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check SPY --setup pullback  # retest of the opening-range high
+python3 "${CLAUDE_SKILL_DIR}/entry.py" watch SPY --setup fvg --until 15:30
+python3 "${CLAUDE_SKILL_DIR}/entry.py" compare SPY                 # every setup side by side, most actionable first
+python3 "${CLAUDE_SKILL_DIR}/entry.py" compare SPY --level 725.82 --fresh 15 --write
+```
+
+`compare` reads the bars once and runs orb, vwap, sma, fvg and pullback (and
+level, with `--level`). Each row gets a state: **fresh** (triggered in the last
+`--fresh` minutes, 10 by default, and no bar since traded down to its stop),
+**waiting** (sorted by how close the last close is to the level), **stale**
+(triggered earlier, stop never touched), **broken** (a bar since the trigger
+traded at or under the stop: a stop order would have filled), expired. It
+shows the stop and the risk a share from the last close. `--write` saves the
+freshest signal to trader/entry.json for /trader-exit; exit code 0 when there
+is one. When the user asks "which setup fits", run `compare`, read the table
+back, and never call a row a buy.
+
+Over a list: `compare --watchlist` (trader/watchlist.json, or a PATH, or a
+text list of tickers) or `compare --symbols SPY,QQQ,TSLA`. One Yahoo request
+a ticker (5 days of bars), about 2 minutes for 170 tickers. It keeps only
+`--states fresh,waiting` (the default) and drops waiting rows more than
+`--near 0.5` percent from firing. The distance is price to the level, except
+for sma, where it is the gap between the two averages. Each waiting row says
+what it still **needs** (a close above VWAP, a dip into the gap, a pullback
+to the level...). A fresh row whose risk is under 0.05% of the price is
+marked TOO TIGHT: /trader-exit would refuse that stop. `--write` saves the
+freshest usable signal; `--json` gives every row.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/entry.py" compare --watchlist                # fresh + waiting within 0.5%
+python3 "${CLAUDE_SKILL_DIR}/entry.py" compare --watchlist --near 0.25 --states fresh,waiting --show 30
 ```
 
 Other flags: `--or-minutes N` (default 15), `--json`, `--offline FILE` (a
@@ -48,7 +86,7 @@ day bar by bar without waiting.
 | `trader/watchlist.json` | the scanner's hits (`hits[].symbol`), for `watchlist` |
 | `trader/config.json` | `no_entries_before` (09:45) and `no_entries_after` (15:30), New York time. Optional |
 | Yahoo chart API | today's bars, `range=1d&interval=5m` (or `1m`): free, unofficial, can lag |
-| `trader/entry.json` | with `check --write`, or when `watch` triggers: symbol, setup, status, time, bar, price, level, opening range |
+| `trader/entry.json` | with `check --write`, or when `watch` triggers: symbol, setup, status, time, bar, price, level, opening range; for vwap, sma, fvg and pullback also `stop_ref`, `stop_ref_label` and `setup_params` (and `gap` for fvg) |
 
 ## The rule
 
@@ -56,6 +94,9 @@ day bar by bar without waiting.
   9:30, 9:35 and 9:40 five-minute bars, or fifteen 1-minute bars. The level
   to beat is the range high.
 - **Level.** A price you give, like a 20-day high from `/trader-scanner`.
+  It counts every bar from the open: a level the stock already closed above
+  this morning returns that old trigger at once. To wait for a NEW close,
+  give a level it has not closed above today (like the high of the day).
 - **The trigger** is the first completed bar after the range that CLOSES
   above the level. A wick above is not a trigger. A close exactly at the
   level is not above it.
@@ -72,6 +113,24 @@ day bar by bar without waiting.
 - **What it says.** Waiting (and how far the last close is from the level),
   triggered, expired, or no data. Before 9:30: not open yet. Before 9:45: the
   range is still forming. Weekends and NYSE holidays: the market is closed.
+
+## The signal setups
+
+Same closed-bar rule, same entry window, same one trigger a day, same
+optional volume check. Each also writes a stop reference (`stop_ref` in
+entry.json): the price that proves the signal wrong. `/trader-exit` uses it
+as the default stop for these four.
+
+| setup | triggers on the first closed bar that... | stop reference |
+| --- | --- | --- |
+| `vwap` | closes above the session VWAP (typical price (H+L+C)/3 weighted by volume, from 9:30) right after a bar that closed at or under it | the lowest low of the dip under VWAP |
+| `sma` | has the `--fast` (9) average of closes above the `--slow` (20) one, after a bar where it was at or under. The previous session's bars seed both averages (it asks Yahoo for 5 days), so they are ready at the open | the lowest low of the last `--fast` bars |
+| `fvg` | dips into a bullish fair value gap and closes back above its top. A gap: bar 1's high under bar 3's low, three bars in a row, at least `--min-gap-pct` (0.05) of the price. A low at or under the gap's bottom fills it; it no longer counts | the gap's bottom |
+| `pullback` | after a close above the opening-range high (or `--level`) and a close clear of the `--pullback-pct` (0.10 %) zone above it, comes back into that zone and closes above the level. A close back at or under the level is a failed breakout: it waits for a new one | the pullback bar's low, or the level if lower |
+
+The Time Machine's random replays work for any of these plans. Its history
+replay (the same rule on the last 60 sessions) knows the opening-range
+breakout only and says it skipped the others.
 
 ## Steps
 
