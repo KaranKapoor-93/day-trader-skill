@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local trading data written by the skills (config, watchlist, entry, plan, orders, logs)
+/trader/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets, in case any land in the repo folder
+.env
+.env.*
