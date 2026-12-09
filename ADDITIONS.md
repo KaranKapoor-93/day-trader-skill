@@ -159,3 +159,21 @@ code problem.
 
 Not financial advice. A signal is information, not a recommendation. Paper
 trade first.
+
+## 8. The setup ranker (`trader-timemachine/rank_setups.py`, new)
+
+One command for the whole chain: every fresh signal on a list of tickers
+(`entry.py compare`), a plan for each (`exit.py plan`, the signal's own stop,
+2R target), the Time Machine on each plan (10,000 replays to 15:55), then a
+ranking by the edge: the target's share of the replays that hit one side,
+minus the share that breaks even at the plan's R (33.3 % at 2R). Ties go to
+the higher average R. `--write` saves trader/ranked.json.
+
+```
+python3 trader-timemachine/rank_setups.py --universe trader/sp500_tickers.txt --add SPY --top 10 --write
+```
+
+`tests/test_rank.py` (new, 15 tests) checks the edge, the ticker lists, the
+ranking order, the left-out reasons and the report, with a fake runner in
+place of the three tools, so it needs no network.
+

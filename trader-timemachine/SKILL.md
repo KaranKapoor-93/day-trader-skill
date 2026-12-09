@@ -11,7 +11,8 @@ description: >-
   off to /trader-budget. Use when the user says "run the time machine",
   "replay this trade", "what are the odds", "simulate this trade", "monte
   carlo", "backtest this setup", "how often does this hit the target", "is
-  this a coin flip", or after /trader-exit writes a plan, before
+  this a coin flip", "rank my setups", "top 10 setups", "which setup is
+  best right now", or after /trader-exit writes a plan, before
   /trader-budget.
 argument-hint: "[path to plan.json, or TICKER]"
 ---
@@ -95,6 +96,40 @@ plain line, when there are fewer than 20 full sessions, when the entry bar is
 not in the data (wrong date, not closed yet, a future day), or when the plan
 does not make sense (a stop above a buy's entry, an entry off the 5-minute
 grid). A live in-progress bar is never used.
+
+## Ranking every fresh setup: rank_setups.py
+
+`rank_setups.py` runs the whole chain on a list of tickers and lists the
+best plans first. It calls the pack's own tools, one after the other:
+
+1. `entry.py compare --states fresh --json` on every ticker: orb, vwap, sma,
+   fvg and pullback. Rows marked TOO TIGHT are dropped.
+2. `exit.py plan --json` for each fresh row, with the row's own stop and a
+   2R target (`--target` to change it).
+3. `timemachine.py run --json` for each plan, 10,000 replays to the plan's
+   flat-by time (15:55).
+4. The ranking: the edge, best first. The edge is the target's share of the
+   replays that hit one side, target / (target + stop), minus the share that
+   breaks even at the plan's R (33.3 % at 2R). Ties go to the higher
+   average R.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --universe trader/sp500_tickers.txt --add SPY
+python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --universe trader/sp500_tickers.txt --add SPY --top 10 --write
+python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --watchlist            # the scanner's trader/watchlist.json
+python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --symbols SPY,QQQ,TSLA --target 1.5R
+```
+
+Other flags: `--fresh 10`, `--replays 10000`, `--until 15:55`, `--workers 4`
+(Time Machine runs at a time), `--json`, `--write [PATH]` (trader/ranked.json),
+`--now` and `--date` to replay a past session. A full S&P 500 run takes
+about 10 minutes (one Yahoo request a ticker for the signals, one more for
+each replayed plan). Read the table back with the rank, the setup, entry,
+stop and target, target first, stop first, neither and the edge. Say which
+rows rank on the replays alone (every setup but orb has no history replay),
+and that "fresh" lasts 10 minutes: re-check a row with `entry.py compare
+TICKER` before anything else. A rank is not a recommendation; never call a
+row a buy.
 
 ## Steps
 
