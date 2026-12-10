@@ -173,7 +173,18 @@ the higher average R. `--write` saves trader/ranked.json.
 python3 trader-timemachine/rank_setups.py --universe trader/sp500_tickers.txt --add SPY --top 10 --write
 ```
 
-`tests/test_rank.py` (new, 15 tests) checks the edge, the ticker lists, the
-ranking order, the left-out reasons and the report, with a fake runner in
-place of the three tools, so it needs no network.
+Volume check: each ranked row carries the trigger bar's RVOL (relative
+volume: its volume over the same 5-minute slot's average in the last 20
+sessions) and the DAY RVOL (the day so far against the same stretch). 1.2x
+or more reads "confirmed", under 0.8x "thin". It is shown, not ranked on.
+`--min-rvol X` leaves out rows under X before their replay, `--no-volume`
+skips the check, `--volume-lookback N` changes the 20 sessions. The bars come
+from the Time Machine's own fetch (`fetch_chart`, `parse_bars`), one request
+a ticker, shared across that ticker's setups.
+
+`tests/test_rank.py` (27 tests) checks the edge, the ticker lists, the
+ranking order, the left-out reasons, the report and the volume check
+(trigger slot, bar and day RVOL, the lookback, `--min-rvol`, one fetch a
+ticker, a failed fetch), with a fake runner and a fake bar loader, so it
+needs no network.
 

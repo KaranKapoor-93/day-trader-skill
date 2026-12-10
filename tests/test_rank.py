@@ -60,7 +60,8 @@ def opts(**kw):
     a = rank.argparse.Namespace(universe=None, watchlist=None, symbols=None, add=None, top=10, target="2R",
                                 fresh=10, replays=10000, seed=19, until=None, workers=2,
                                 config="trader/config.json", date=None, now=None, offline=None,
-                                tm_offline=None, write=None, json=False)
+                                tm_offline=None, write=None, json=False,
+                                no_volume=True, min_rvol=None, volume_lookback=20)
     for k, v in kw.items():
         setattr(a, k, v)
     return a
@@ -159,6 +160,104 @@ class Pipeline(unittest.TestCase):
         self.assertEqual([r["symbol"] for r in ranked], ["YYY", "XXX"])
 
 
+def sessions(today_vols, past_vols, date="2026-10-19", n_past=20):
+    """{date: {slot: bar}} with only volume set. today_vols / past_vols: {slot: volume}."""
+    days = {}
+    for i in range(n_past):
+        days["2026-09-%02d" % (i + 1)] = dict((s, {"v": v}) for s, v in past_vols.items())
+    days[date] = dict((s, {"v": v}) for s, v in today_vols.items())
+    return days
+
+
+class Volume(unittest.TestCase):
+    def test_trigger_slot_is_the_bar_that_closed_at_the_trigger_time(self):
+        self.assertEqual(rank.trigger_slot("9:35 AM"), 0)     # the 9:30 bar
+        self.assertEqual(rank.trigger_slot("10:15 AM"), 8)    # the 10:10 bar
+        self.assertEqual(rank.trigger_slot("1:45 PM"), 50)
+        self.assertEqual(rank.trigger_slot("13:45"), 50)
+        self.assertIsNone(rank.trigger_slot("9:30 AM"))       # no bar closes at the open
+        self.assertIsNone(rank.trigger_slot(None))
+
+    def test_bar_and_day_rvol(self):
+        # usual: 100 a bar; today: 120, 80, then a 300 trigger bar
+        days = sessions({0: 120, 1: 80, 2: 300}, {0: 100, 1: 100, 2: 100})
+        v = rank.rvol(days, "2026-10-19", 2)
+        self.assertEqual(v["rvol"], 3.0)
+        self.assertAlmostEqual(v["day_rvol"], 500 / 300.0, places=2)
+        self.assertEqual(v["read"], "confirmed")
+        self.assertEqual(v["sessions"], 20)
+
+    def test_lookback_uses_the_latest_sessions_only(self):
+        days = sessions({0: 100}, {0: 100})
+        days["2026-08-01"] = {0: {"v": 1000000}}   # older than the 5 latest: ignored
+        self.assertEqual(rank.rvol(days, "2026-10-19", 0, lookback=5)["rvol"], 1.0)
+
+    def test_reads(self):
+        self.assertEqual(rank.volume_read(1.2), "confirmed")
+        self.assertEqual(rank.volume_read(1.0), "normal")
+        self.assertEqual(rank.volume_read(0.79), "thin")
+
+    def test_missing_bar_or_baseline(self):
+        self.assertIsNone(rank.rvol(sessions({0: 100}, {0: 100}), "2026-10-19", 5))
+        self.assertIsNone(rank.rvol({"2026-10-19": {0: {"v": 5}}}, "2026-10-19", 0))
+
+    def rows_and_fake(self):
+        rows = [row("AAA", "vwap", 100.0, 99.0), row("BBB", "fvg", 50.0, 49.8)]
+        fake = FakeRunner(rows, {"AAA": tm_doc(0.4, 0.4, 0.1), "BBB": tm_doc(0.45, 0.45, 0.35)})
+        # 10:15 AM trigger = slot 8: AAA on 1.5x volume, BBB on 0.5x
+        vols = {"AAA": sessions({8: 150}, {8: 100}), "BBB": sessions({8: 50}, {8: 100})}
+        calls = []
+
+        def loader(sym, a):
+            calls.append(sym)
+            return vols[sym]
+        return rows, fake, loader, calls
+
+    def test_ranked_rows_carry_their_volume(self):
+        rows, fake, loader, calls = self.rows_and_fake()
+        ranked, left = rank.rank(rows, opts(no_volume=False), fake, loader)
+        by = dict((r["symbol"], r) for r in ranked)
+        self.assertEqual(by["AAA"]["rvol"], 1.5)
+        self.assertEqual(by["AAA"]["volume_read"], "confirmed")
+        self.assertEqual(by["BBB"]["volume_read"], "thin")
+        self.assertEqual([r["symbol"] for r in ranked], ["BBB", "AAA"])   # still ranked by the edge
+        self.assertEqual(left, [])
+
+    def test_min_rvol_leaves_out_thin_triggers_before_the_replay(self):
+        rows, fake, loader, calls = self.rows_and_fake()
+        ranked, left = rank.rank(rows, opts(no_volume=False, min_rvol=1.2), fake, loader)
+        self.assertEqual([r["symbol"] for r in ranked], ["AAA"])
+        self.assertIn("thin volume", left[0]["reason"])
+        replayed = [c[c.index("--symbol") + 1] for c in fake.calls if os.path.basename(c[0]) == "timemachine.py"]
+        self.assertEqual(replayed, ["AAA"])
+
+    def test_one_fetch_a_ticker(self):
+        rows = [row("AAA", "vwap", 100.0, 99.0), row("AAA", "orb", 100.0, 99.5)]
+        fake = FakeRunner(rows, {"AAA": tm_doc(0.4, 0.4, 0.1)})
+        calls = []
+
+        def loader(sym, a):
+            calls.append(sym)
+            return sessions({8: 100}, {8: 100})
+        rank.rank(rows, opts(no_volume=False), fake, loader)
+        self.assertEqual(calls, ["AAA"])
+
+    def test_a_failed_fetch_keeps_the_row_without_volume(self):
+        rows = [row("AAA", "vwap", 100.0, 99.0)]
+        fake = FakeRunner(rows, {"AAA": tm_doc(0.4, 0.4, 0.1)})
+
+        def loader(sym, a):
+            raise rank.RankError("could not reach Yahoo")
+        ranked, left = rank.rank(rows, opts(no_volume=False), fake, loader)
+        self.assertIsNone(ranked[0]["rvol"])
+        self.assertIn("could not reach Yahoo", ranked[0]["volume_note"])
+
+    def test_no_volume_never_fetches(self):
+        rows, fake, loader, calls = self.rows_and_fake()
+        rank.rank(rows, opts(no_volume=True), fake, loader)
+        self.assertEqual(calls, [])
+
+
 class Report(unittest.TestCase):
     def doc(self, ranked):
         return {"as_of": "2026-10-19 10:17", "tickers": 3, "fresh": len(ranked), "replays": 10000,
@@ -176,6 +275,16 @@ class Report(unittest.TestCase):
         self.assertIn("replays alone", text)       # vwap has no history replay
         self.assertNotIn("%%", text)
 
+    def test_volume_columns_and_thin_note(self):
+        r = rank.rank_row(row("AAA", "vwap", 100.0, 99.0),
+                          {"entry": 100.0, "stop": 99.0, "target": 102.0, "risk_per_share": 1.0},
+                          tm_doc(0.45, 0.45, 0.35),
+                          {"rvol": 0.5, "day_rvol": 0.9, "read": "thin"})
+        text = "\n".join(rank.report(self.doc([r]), 10))
+        self.assertIn("0.50x", text)
+        self.assertIn("RVOL = relative volume", text)
+        self.assertIn("Thin trigger volume: AAA vwap", text)
+
     def test_nothing_to_rank(self):
         text = "\n".join(rank.report(self.doc([]), 10))
         self.assertIn("Nothing to rank", text)
@@ -188,6 +297,13 @@ class Main(unittest.TestCase):
             code = rank.main(["--symbols", "SPY", "--top", "0"])
         self.assertEqual(code, 1)
         self.assertIn("--top", err.getvalue())
+
+    def test_min_rvol_with_no_volume_is_refused(self):
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            code = rank.main(["--symbols", "SPY", "--no-volume", "--min-rvol", "1.2"])
+        self.assertEqual(code, 1)
+        self.assertIn("--min-rvol", err.getvalue())
 
 
 if __name__ == "__main__":

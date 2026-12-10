@@ -10,7 +10,7 @@ each plan in the Time Machine and lists the best ones first:
     python3 rank_setups.py --symbols SPY,QQQ,TSLA,NVDA
     python3 rank_setups.py --watchlist                      # the scanner's trader/watchlist.json
 
-The four steps, each one the pack's own tool (run as a separate process, so
+The steps, each one the pack's own tool (run as a separate process, so
 the numbers are the same as running the tools by hand):
 
   1. Signals.  entry.py compare --states fresh --json: orb, vwap, sma, fvg and
@@ -23,7 +23,15 @@ the numbers are the same as running the tools by hand):
                its reason.
   3. Replays.  timemachine.py run --json for each plan, --replays sessions
                (10,000) to --until (the plan's flat-by time, 15:55).
-  4. Ranking.  By the edge, best first: the target's share of the replays that
+  4. Volume.   The trigger bar's RVOL (relative volume): its volume over the
+               average volume of the same 5-minute slot in the last
+               --volume-lookback sessions (20), plus the day so far against
+               the same stretch of those sessions. 1.2x or more reads
+               "confirmed", under 0.8x "thin". It is shown, not ranked on;
+               --min-rvol X leaves out rows whose trigger bar is under X.
+               Uses the Time Machine's own Yahoo fetch (one request a ticker).
+               --no-volume skips it.
+  5. Ranking.  By the edge, best first: the target's share of the replays that
                hit one side, target / (target + stop), minus the share that
                breaks even at the plan's R, 1 / (1 + R) (33 % at 2R). A
                positive edge means the target came first more often than the
@@ -44,17 +52,22 @@ Exit codes: 0 = at least one ranked row, 1 = nothing to rank or an error.
 import argparse
 import concurrent.futures
 import datetime
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ENTRY = os.path.join(ROOT, "trader-entry", "entry.py")
 EXIT = os.path.join(ROOT, "trader-exit", "exit.py")
 TM = os.path.join(HERE, "timemachine.py")
+VOLUME_LOOKBACK = 20   # past sessions in the volume baseline
+CONFIRMED = 1.2        # trigger bar RVOL at or above this reads "confirmed"
+THIN = 0.8             # under this reads "thin"
 NOTE = ("A replay built from the stock's own last 60 days is not a prediction, and a rank is not a "
         "recommendation. Nothing was placed.")
 
@@ -191,7 +204,118 @@ def replay_plan(plan, a, runner=run_tool):
     return parse_json(out, "timemachine.py run"), None
 
 
-# ---------------------------------------------------------------- step 4: the ranking
+# ---------------------------------------------------------------- step 4: volume
+
+_TM_MODULE = None
+
+
+def tm_module():
+    """timemachine.py loaded as a module, once, for its Yahoo fetch and bar parsing."""
+    global _TM_MODULE
+    if _TM_MODULE is None:
+        spec = importlib.util.spec_from_file_location("trader_timemachine_for_rank", TM)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _TM_MODULE = mod
+    return _TM_MODULE
+
+
+def load_sessions(sym, a):
+    """{date: {slot: bar}} of completed regular-session 5-minute bars, 60 days, from the
+    Time Machine's own fetch (or --tm-offline). Each bar carries its volume as "v"."""
+    tm = tm_module()
+    try:
+        text = tm.read_offline(a.tm_offline, sym) if a.tm_offline else tm.fetch_chart(sym)
+        result = tm.chart_result(text, sym)
+        _, bars, _ = tm.parse_bars(result, tm.parse_now(a.now))
+    except tm.TMError as e:
+        raise RankError(str(e))
+    return tm.split_sessions(bars)
+
+
+def trigger_slot(trigger_time):
+    """The 5-minute slot (0 = the 9:30 bar) of the bar that closed at a trigger time
+    like "10:15 AM". entry.py stamps a trigger with the bar's close, so the bar
+    started 5 minutes earlier. None when the time can't be read."""
+    try:
+        t = datetime.datetime.strptime((trigger_time or "").strip().upper(), "%I:%M %p")
+    except ValueError:
+        try:
+            t = datetime.datetime.strptime((trigger_time or "").strip(), "%H:%M")
+        except ValueError:
+            return None
+    start = t.hour * 60 + t.minute - 5 - (9 * 60 + 30)
+    return start // 5 if start >= 0 else None
+
+
+def rvol(days, date, slot, lookback=VOLUME_LOOKBACK):
+    """Relative volume of one bar, from {date: {slot: bar}}.
+
+    bar_rvol: the bar's volume / the average volume of the same slot over the last
+              `lookback` sessions before `date` that have that slot.
+    day_rvol: the day's volume up to and including that bar / the same sessions'
+              average volume over the same slots.
+    Returns a dict, or None when the bar or the baseline is missing."""
+    today = days.get(date) or {}
+    bar = today.get(slot)
+    if bar is None:
+        return None
+    past = [d for d in sorted(days) if d < date][-lookback:]
+    same = [days[d][slot]["v"] for d in past if slot in days[d]]
+    if not same or sum(same) <= 0:
+        return None
+    avg = float(sum(same)) / len(same)
+    # The day so far: slots 0..slot, summed today and averaged across the past sessions
+    cum_today = sum(b["v"] for s, b in today.items() if s <= slot)
+    cum_past = [sum(b["v"] for s, b in days[d].items() if s <= slot) for d in past]
+    cum_avg = float(sum(cum_past)) / len(cum_past) if cum_past else 0.0
+    bar_x = bar["v"] / avg
+    return {"bar_volume": int(bar["v"]), "slot_avg": int(round(avg)), "rvol": round(bar_x, 2),
+            "day_rvol": round(cum_today / cum_avg, 2) if cum_avg > 0 else None,
+            "sessions": len(same), "read": volume_read(bar_x)}
+
+
+def volume_read(x):
+    """One word for a trigger bar's RVOL."""
+    if x is None:
+        return None
+    if x >= CONFIRMED:
+        return "confirmed"
+    if x < THIN:
+        return "thin"
+    return "normal"
+
+
+class VolumeCache(object):
+    """One fetch a ticker, shared across its setups and the worker threads."""
+
+    def __init__(self, a, loader=load_sessions):
+        self.a, self.loader, self.lock, self.data = a, loader, threading.Lock(), {}
+
+    def days(self, sym):
+        with self.lock:
+            if sym not in self.data:
+                try:
+                    self.data[sym] = (self.loader(sym, self.a), None)
+                except RankError as e:
+                    self.data[sym] = (None, str(e))
+            return self.data[sym]
+
+    def check(self, row, date):
+        """(volume dict, None) or (None, reason)."""
+        slot = trigger_slot(row.get("trigger_time"))
+        if slot is None:
+            return None, "no trigger time to read the volume at"
+        days, err = self.days(row["symbol"])
+        if days is None:
+            return None, err
+        v = rvol(days, date, slot, getattr(self.a, "volume_lookback", VOLUME_LOOKBACK))
+        if v is None:
+            return None, "no volume for the trigger bar or its baseline"
+        return v, None
+
+
+# ---------------------------------------------------------------- step 5: the ranking
 
 def edge(mc):
     """(edge, share, break_even), the Time Machine's own lean() measure, or None when no
@@ -204,8 +328,8 @@ def edge(mc):
     return share - even, share, even
 
 
-def rank_row(row, plan, tm):
-    """One ranked row: the signal, its plan and its Time Machine numbers."""
+def rank_row(row, plan, tm, volume=None, volume_note=None):
+    """One ranked row: the signal, its plan, its Time Machine numbers and its volume."""
     mc = tm.get("mc") or {}
     e = edge(mc)
     hist = tm.get("history") or {}
@@ -223,6 +347,11 @@ def rank_row(row, plan, tm):
         "history_trades": hist.get("triggered"),
         "history_note": hist.get("note"),
         "verdict": tm.get("verdict"),
+        "rvol": (volume or {}).get("rvol"),
+        "day_rvol": (volume or {}).get("day_rvol"),
+        "volume_read": (volume or {}).get("read"),
+        "volume": volume,
+        "volume_note": volume_note,
     }
 
 
@@ -233,9 +362,12 @@ def sort_key(r):
     return (-e, -avg, r["symbol"], r["setup"])
 
 
-def rank(rows, a, runner=run_tool):
-    """Steps 2 to 4 for every fresh row. Returns (ranked, left_out)."""
+def rank(rows, a, runner=run_tool, loader=load_sessions):
+    """Steps 2 to 5 for every fresh row. Returns (ranked, left_out)."""
     ranked, left_out = [], []
+    use_volume = not getattr(a, "no_volume", False)
+    min_rvol = getattr(a, "min_rvol", None)
+    cache = VolumeCache(a, loader) if use_volume else None
     plans = []
     for row in rows:
         plan, why = plan_signal(row, a, runner)
@@ -246,16 +378,24 @@ def rank(rows, a, runner=run_tool):
 
     def one(item):
         row, plan = item
+        vol, vol_why = (None, None)
+        if cache is not None:
+            vol, vol_why = cache.check(row, plan["date"])
+            # --min-rvol: a thin trigger bar is left out before its replay
+            if min_rvol is not None and (vol is None or vol["rvol"] < min_rvol):
+                why = ("thin volume: trigger bar %.2fx the usual, under --min-rvol %.2fx" % (vol["rvol"], min_rvol)
+                       if vol else "volume unknown (%s), and --min-rvol is set" % vol_why)
+                return row, plan, None, why, vol, vol_why
         tm, why = replay_plan(plan, a, runner)
-        return row, plan, tm, why
+        return row, plan, tm, why, vol, vol_why
 
     # The replays fetch 60 days of bars each, so run a few at a time.
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.workers)) as pool:
-        for row, plan, tm, why in pool.map(one, plans):
+        for row, plan, tm, why, vol, vol_why in pool.map(one, plans):
             if tm is None:
                 left_out.append({"symbol": row["symbol"], "setup": row["setup"], "reason": why})
             else:
-                ranked.append(rank_row(row, plan, tm))
+                ranked.append(rank_row(row, plan, tm, vol, vol_why))
     ranked.sort(key=sort_key)
     return ranked, left_out
 
@@ -264,6 +404,11 @@ def rank(rows, a, runner=run_tool):
 
 def pct(x):
     return "-" if x is None else "%.1f%%" % (100.0 * x)
+
+
+def times(x):
+    """A volume multiple like 1.35x, or - when unknown."""
+    return "-" if x is None else "%.2fx" % x
 
 
 def report(doc, top):
@@ -275,28 +420,37 @@ def report(doc, top):
         lines.append("Nothing to rank: no fresh signal made it through the plan and the replays.")
     else:
         lines.append("")
-        lines.append("%-3s %-6s %-9s %-8s %9s %9s %9s %6s %7s %7s %7s %7s %6s" % (
+        lines.append("%-3s %-6s %-9s %-8s %9s %9s %9s %6s %7s %7s %7s %7s %6s %6s %6s" % (
             "#", "TICKER", "SETUP", "TRIGGER", "ENTRY", "STOP", "TARGET", "RISK", "TARGET", "STOP", "NEITHER",
-            "EDGE", "AVG R"))
-        lines.append("%-3s %-6s %-9s %-8s %9s %9s %9s %6s %7s %7s %7s %7s %6s" % (
-            "", "", "", "", "", "", "", "", "FIRST", "FIRST", "", "", ""))
+            "EDGE", "AVG R", "RVOL", "DAY"))
+        lines.append("%-3s %-6s %-9s %-8s %9s %9s %9s %6s %7s %7s %7s %7s %6s %6s %6s" % (
+            "", "", "", "", "", "", "", "", "FIRST", "FIRST", "", "", "", "BAR", "RVOL"))
         for i, r in enumerate(doc["ranked"][:top], 1):
-            lines.append("%-3d %-6s %-9s %-8s %9.2f %9.2f %9.2f %5.2f%% %7s %7s %7s %+6.1f %+6.2f" % (
+            lines.append("%-3d %-6s %-9s %-8s %9.2f %9.2f %9.2f %5.2f%% %7s %7s %7s %+6.1f %+6.2f %6s %6s" % (
                 i, r["symbol"], r["setup"], r["trigger_time"] or "-", r["entry"], r["stop"], r["target"],
                 r["risk_pct"], pct(r["p_target"]), pct(r["p_stop"]), pct(r["p_neither"]),
-                100.0 * (r["edge"] or 0.0), r["avg_R"] or 0.0))
+                100.0 * (r["edge"] or 0.0), r["avg_R"] or 0.0, times(r.get("rvol")), times(r.get("day_rvol"))))
         lines.append("")
         lines.append("EDGE = the target's share of the replays that hit one side, minus the share that breaks "
                      "even at the plan's R (33.3% at 2R), in percentage points. Positive: the target came first "
                      "more often than the plan needs.")
+        if any(r.get("rvol") is not None for r in doc["ranked"][:top]):
+            lines.append("RVOL = relative volume: the trigger bar's volume over the same 5-minute slot's average "
+                         "in the last %d sessions; DAY RVOL = the day so far against the same stretch. "
+                         "%.1fx or more confirms the move, under %.1fx is a thin trigger."
+                         % (doc.get("volume_lookback") or VOLUME_LOOKBACK, CONFIRMED, THIN))
+            thin = ["%s %s" % (r["symbol"], r["setup"]) for r in doc["ranked"][:top] if r.get("volume_read") == "thin"]
+            if thin:
+                lines.append("Thin trigger volume: %s. The breakout had less volume behind it than usual "
+                             "for that time of day." % ", ".join(thin))
         many = [r["symbol"] for r in doc["ranked"][:top] if (r["p_neither"] or 0) > 0.4]
         if many:
             lines.append("Most replays hit neither side for %s: the edge rests on few replays there, and the "
                          "price at the flat-by decides the rest." % ", ".join(many))
         no_hist = sum(1 for r in doc["ranked"][:top] if r["setup"] != "orb")
         if no_hist:
-            lines.append("%d of these rank on the 10,000 replays alone: the history replay knows the "
-                         "opening-range breakout (orb) only." % no_hist)
+            lines.append("%d of these rank on the %s replays alone: the history replay knows the "
+                         "opening-range breakout (orb) only." % (no_hist, "{:,}".format(doc["replays"])))
     if doc["left_out"]:
         lines.append("Left out %d: %s." % (len(doc["left_out"]), "; ".join(
             "%s %s (%s)" % (x["symbol"], x["setup"], x["reason"]) for x in doc["left_out"][:8])
@@ -321,6 +475,11 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=19)
     ap.add_argument("--until", help="end each replay at this time (default: the plan's flat-by, 15:55)")
     ap.add_argument("--workers", type=int, default=4, help="Time Machine runs at a time (default 4)")
+    ap.add_argument("--min-rvol", type=float, metavar="X",
+                    help="leave out rows whose trigger bar's relative volume is under X, e.g. 1.2")
+    ap.add_argument("--volume-lookback", type=int, default=VOLUME_LOOKBACK,
+                    help="past sessions in the volume baseline (default %d)" % VOLUME_LOOKBACK)
+    ap.add_argument("--no-volume", action="store_true", help="skip the volume check")
     ap.add_argument("--config", default="trader/config.json")
     ap.add_argument("--date", help="session date YYYY-MM-DD (default today)")
     ap.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
@@ -333,16 +492,21 @@ def main(argv=None):
     try:
         if a.top < 1:
             raise RankError("--top must be at least 1")
+        if a.volume_lookback < 1:
+            raise RankError("--volume-lookback must be at least 1")
+        if a.no_volume and a.min_rvol is not None:
+            raise RankError("--min-rvol needs the volume check: drop --no-volume")
         syms = gather_tickers(a)
         print("Step 1 of 3: every setup on %d tickers (one Yahoo request each)..." % len(syms), file=sys.stderr)
         rows, cmp_doc = find_signals(syms, a)
-        print("Step 2-3 of 3: planning and replaying %d fresh signals..." % len(rows), file=sys.stderr)
+        print("Steps 2-3 of 3: planning, volume and replaying %d fresh signals..." % len(rows), file=sys.stderr)
         ranked, left_out = rank(rows, a)
         doc = {"created_by": "trader-timemachine rank_setups",
                "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "as_of": cmp_doc.get("now"), "tickers": len(syms), "checked": cmp_doc.get("checked"),
                "fresh": len(rows), "fresh_minutes": a.fresh, "replays": a.replays,
                "until": a.until or "the flat-by (15:55)", "target": a.target,
+               "volume_lookback": None if a.no_volume else a.volume_lookback, "min_rvol": a.min_rvol,
                "ranked": ranked, "left_out": left_out, "errors": cmp_doc.get("errors") or [], "note": NOTE}
         if a.write:
             d = os.path.dirname(a.write)

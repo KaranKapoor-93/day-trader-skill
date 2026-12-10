@@ -108,7 +108,15 @@ best plans first. It calls the pack's own tools, one after the other:
    2R target (`--target` to change it).
 3. `timemachine.py run --json` for each plan, 10,000 replays to the plan's
    flat-by time (15:55).
-4. The ranking: the edge, best first. The edge is the target's share of the
+4. The volume check: the trigger bar's RVOL (relative volume), its volume
+   over the average of the same 5-minute slot in the last 20 sessions, and
+   the DAY RVOL, the day so far against the same stretch of those sessions.
+   1.2x or more reads "confirmed", under 0.8x "thin". It is shown in the
+   table, not ranked on. `--min-rvol 1.2` leaves out rows whose trigger bar
+   is under 1.2x (before their replay); `--no-volume` skips the check;
+   `--volume-lookback N` changes the 20 sessions. It uses the Time Machine's
+   own Yahoo fetch, one request a ticker.
+5. The ranking: the edge, best first. The edge is the target's share of the
    replays that hit one side, target / (target + stop), minus the share that
    breaks even at the plan's R (33.3 % at 2R). Ties go to the higher
    average R.
@@ -118,6 +126,7 @@ python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --universe trader/sp500_tickers.txt
 python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --universe trader/sp500_tickers.txt --add SPY --top 10 --write
 python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --watchlist            # the scanner's trader/watchlist.json
 python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --symbols SPY,QQQ,TSLA --target 1.5R
+python3 "${CLAUDE_SKILL_DIR}/rank_setups.py" --symbols SPY,NVDA --min-rvol 1.2   # volume-confirmed only
 ```
 
 Other flags: `--fresh 10`, `--replays 10000`, `--until 15:55`, `--workers 4`
@@ -125,7 +134,8 @@ Other flags: `--fresh 10`, `--replays 10000`, `--until 15:55`, `--workers 4`
 `--now` and `--date` to replay a past session. A full S&P 500 run takes
 about 10 minutes (one Yahoo request a ticker for the signals, one more for
 each replayed plan). Read the table back with the rank, the setup, entry,
-stop and target, target first, stop first, neither and the edge. Say which
+stop and target, target first, stop first, neither, the edge and the RVOL,
+and name any row with a thin trigger bar. Say which
 rows rank on the replays alone (every setup but orb has no history replay),
 and that "fresh" lasts 10 minutes: re-check a row with `entry.py compare
 TICKER` before anything else. A rank is not a recommendation; never call a
