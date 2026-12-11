@@ -31,6 +31,13 @@ the numbers are the same as running the tools by hand):
                --min-rvol X leaves out rows whose trigger bar is under X.
                Uses the Time Machine's own Yahoo fetch (one request a ticker).
                --no-volume skips it.
+     Candle.   From the same fetch, the trigger bar's candle (candles.py):
+               its shape (trend bar, hammer, doji, shooting star ...), body
+               and wicks, where it closed in its range, how it sits against
+               the bar before (inside, outside, engulfing) and the structure
+               of the last 6 bars. "strong" when it leans bullish and closed
+               in the top third, "weak" when it leans bearish or closed in the
+               bottom third. Shown, not ranked on. --no-candle skips it.
   5. Ranking.  By the edge, best first: the target's share of the replays that
                hit one side, target / (target + stop), minus the share that
                breaks even at the plan's R, 1 / (1 + R) (33 % at 2R). A
@@ -65,6 +72,7 @@ ROOT = os.path.dirname(HERE)
 ENTRY = os.path.join(ROOT, "trader-entry", "entry.py")
 EXIT = os.path.join(ROOT, "trader-exit", "exit.py")
 TM = os.path.join(HERE, "timemachine.py")
+CANDLES = os.path.join(HERE, "candles.py")
 VOLUME_LOOKBACK = 20   # past sessions in the volume baseline
 CONFIRMED = 1.2        # trigger bar RVOL at or above this reads "confirmed"
 THIN = 0.8             # under this reads "thin"
@@ -220,6 +228,20 @@ def tm_module():
     return _TM_MODULE
 
 
+_CANDLES_MODULE = None
+
+
+def candles_module():
+    """candles.py loaded as a module, once, for the trigger bar's candle read."""
+    global _CANDLES_MODULE
+    if _CANDLES_MODULE is None:
+        spec = importlib.util.spec_from_file_location("trader_candles_for_rank", CANDLES)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _CANDLES_MODULE = mod
+    return _CANDLES_MODULE
+
+
 def load_sessions(sym, a):
     """{date: {slot: bar}} of completed regular-session 5-minute bars, 60 days, from the
     Time Machine's own fetch (or --tm-offline). Each bar carries its volume as "v"."""
@@ -314,6 +336,20 @@ class VolumeCache(object):
             return None, "no volume for the trigger bar or its baseline"
         return v, None
 
+    def check_candle(self, row, date):
+        """(candle dict, None) or (None, reason): the trigger bar's candle, read from the
+        same cached sessions as the volume (no second fetch)."""
+        slot = trigger_slot(row.get("trigger_time"))
+        if slot is None:
+            return None, "no trigger time to read the candle at"
+        days, err = self.days(row["symbol"])
+        if days is None:
+            return None, err
+        c = candles_module().read_trigger(days.get(date) or {}, slot)
+        if c is None:
+            return None, "no prices for the trigger bar"
+        return c, None
+
 
 # ---------------------------------------------------------------- step 5: the ranking
 
@@ -328,8 +364,9 @@ def edge(mc):
     return share - even, share, even
 
 
-def rank_row(row, plan, tm, volume=None, volume_note=None):
-    """One ranked row: the signal, its plan, its Time Machine numbers and its volume."""
+def rank_row(row, plan, tm, volume=None, volume_note=None, candle=None, candle_note=None):
+    """One ranked row: the signal, its plan, its Time Machine numbers, its volume and
+    its trigger bar's candle."""
     mc = tm.get("mc") or {}
     e = edge(mc)
     hist = tm.get("history") or {}
@@ -352,6 +389,10 @@ def rank_row(row, plan, tm, volume=None, volume_note=None):
         "volume_read": (volume or {}).get("read"),
         "volume": volume,
         "volume_note": volume_note,
+        "candle": (candle or {}).get("kind"),
+        "candle_fit": (candle or {}).get("fit"),
+        "candle_read": candle,
+        "candle_note": candle_note,
     }
 
 
@@ -367,7 +408,9 @@ def rank(rows, a, runner=run_tool, loader=load_sessions):
     ranked, left_out = [], []
     use_volume = not getattr(a, "no_volume", False)
     min_rvol = getattr(a, "min_rvol", None)
-    cache = VolumeCache(a, loader) if use_volume else None
+    use_candle = not getattr(a, "no_candle", False)
+    # One fetch a ticker serves both the volume and the candle read
+    cache = VolumeCache(a, loader) if (use_volume or use_candle) else None
     plans = []
     for row in rows:
         plan, why = plan_signal(row, a, runner)
@@ -379,23 +422,26 @@ def rank(rows, a, runner=run_tool, loader=load_sessions):
     def one(item):
         row, plan = item
         vol, vol_why = (None, None)
-        if cache is not None:
+        bar, bar_why = (None, None)
+        if use_candle:
+            bar, bar_why = cache.check_candle(row, plan["date"])
+        if use_volume:
             vol, vol_why = cache.check(row, plan["date"])
             # --min-rvol: a thin trigger bar is left out before its replay
             if min_rvol is not None and (vol is None or vol["rvol"] < min_rvol):
                 why = ("thin volume: trigger bar %.2fx the usual, under --min-rvol %.2fx" % (vol["rvol"], min_rvol)
                        if vol else "volume unknown (%s), and --min-rvol is set" % vol_why)
-                return row, plan, None, why, vol, vol_why
+                return row, plan, None, why, vol, vol_why, bar, bar_why
         tm, why = replay_plan(plan, a, runner)
-        return row, plan, tm, why, vol, vol_why
+        return row, plan, tm, why, vol, vol_why, bar, bar_why
 
     # The replays fetch 60 days of bars each, so run a few at a time.
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.workers)) as pool:
-        for row, plan, tm, why, vol, vol_why in pool.map(one, plans):
+        for row, plan, tm, why, vol, vol_why, bar, bar_why in pool.map(one, plans):
             if tm is None:
                 left_out.append({"symbol": row["symbol"], "setup": row["setup"], "reason": why})
             else:
-                ranked.append(rank_row(row, plan, tm, vol, vol_why))
+                ranked.append(rank_row(row, plan, tm, vol, vol_why, bar, bar_why))
     ranked.sort(key=sort_key)
     return ranked, left_out
 
@@ -443,6 +489,21 @@ def report(doc, top):
             if thin:
                 lines.append("Thin trigger volume: %s. The breakout had less volume behind it than usual "
                              "for that time of day." % ", ".join(thin))
+        read = [r for r in doc["ranked"][:top] if r.get("candle_read")]
+        if read:
+            lines.append("")
+            lines.append("Trigger bar candles (price action, shown, not ranked on):")
+            for r in read:
+                c = r["candle_read"]
+                rel = ", ".join(c.get("relation") or [])
+                lines.append("  %s %s %s: %s. %s%s. Fit for a long: %s. Structure: %s." % (
+                    r["symbol"], r["setup"], r["trigger_time"] or "-", c["name"], c["traits"],
+                    "; " + rel if rel else "", c["fit"], c["structure_note"]))
+            weak = ["%s %s" % (r["symbol"], r["setup"]) for r in read if r.get("candle_fit") == "weak"]
+            if weak:
+                lines.append("Weak trigger candle: %s. The trigger bar leaned bearish or closed in the bottom "
+                             "third of its range." % ", ".join(weak))
+            lines.append("")
         many = [r["symbol"] for r in doc["ranked"][:top] if (r["p_neither"] or 0) > 0.4]
         if many:
             lines.append("Most replays hit neither side for %s: the edge rests on few replays there, and the "
@@ -480,6 +541,7 @@ def main(argv=None):
     ap.add_argument("--volume-lookback", type=int, default=VOLUME_LOOKBACK,
                     help="past sessions in the volume baseline (default %d)" % VOLUME_LOOKBACK)
     ap.add_argument("--no-volume", action="store_true", help="skip the volume check")
+    ap.add_argument("--no-candle", action="store_true", help="skip the trigger bar's candle read")
     ap.add_argument("--config", default="trader/config.json")
     ap.add_argument("--date", help="session date YYYY-MM-DD (default today)")
     ap.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
@@ -499,7 +561,7 @@ def main(argv=None):
         syms = gather_tickers(a)
         print("Step 1 of 3: every setup on %d tickers (one Yahoo request each)..." % len(syms), file=sys.stderr)
         rows, cmp_doc = find_signals(syms, a)
-        print("Steps 2-3 of 3: planning, volume and replaying %d fresh signals..." % len(rows), file=sys.stderr)
+        print("Steps 2-3 of 3: planning, volume, candles and replaying %d fresh signals..." % len(rows), file=sys.stderr)
         ranked, left_out = rank(rows, a)
         doc = {"created_by": "trader-timemachine rank_setups",
                "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

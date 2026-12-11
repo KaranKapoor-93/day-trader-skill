@@ -182,9 +182,19 @@ skips the check, `--volume-lookback N` changes the 20 sessions. The bars come
 from the Time Machine's own fetch (`fetch_chart`, `parse_bars`), one request
 a ticker, shared across that ticker's setups.
 
-`tests/test_rank.py` (27 tests) checks the edge, the ticker lists, the
+Candle read (`trader-timemachine/candles.py`, new): from the same cached
+bars, the trigger bar's candle shape, body and wick sizes, close location,
+its relation to the bar before (inside, outside, engulfing) and the
+structure of the last 6 bars. Each ranked row gains `candle` (the shape),
+`candle_fit` (strong, mixed or weak for a long) and `candle_read` (the full
+read); the report lists them under the table and names the weak ones. Shown,
+not ranked on. `--no-candle` skips it. `python3 candles.py SPY` prints the
+last 3 completed bars of the day.
+
+`tests/test_rank.py` (36 tests) checks the edge, the ticker lists, the
 ranking order, the left-out reasons, the report and the volume check
 (trigger slot, bar and day RVOL, the lookback, `--min-rvol`, one fetch a
-ticker, a failed fetch), with a fake runner and a fake bar loader, so it
+ticker, a failed fetch) and the candle read (shapes, engulfing, structure,
+the fit, one fetch for volume and candle, the report), with a fake runner and a fake bar loader, so it
 needs no network.
 

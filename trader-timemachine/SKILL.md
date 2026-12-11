@@ -116,6 +116,15 @@ best plans first. It calls the pack's own tools, one after the other:
    is under 1.2x (before their replay); `--no-volume` skips the check;
    `--volume-lookback N` changes the 20 sessions. It uses the Time Machine's
    own Yahoo fetch, one request a ticker.
+   The candle read (`candles.py`), from the same fetch: the trigger bar's
+   shape (trend bar, hammer, doji, shooting star, spinning top ...), its body
+   and wicks, where it closed in its range, how it sits against the bar
+   before (inside, outside, engulfing, higher or lower high and low) and the
+   structure of the last 6 bars (rising, falling, tight, choppy). For a long
+   entry it reads "strong" when the bar leans bullish and closed in the top
+   third, "weak" when it leans bearish or closed in the bottom third, else
+   "mixed". Shown under the table, not ranked on; `--no-candle` skips it.
+   `python3 candles.py SPY` prints today's last 3 completed bars on its own.
 5. The ranking: the edge, best first. The edge is the target's share of the
    replays that hit one side, target / (target + stop), minus the share that
    breaks even at the plan's R (33.3 % at 2R). Ties go to the higher

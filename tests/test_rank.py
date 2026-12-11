@@ -61,7 +61,7 @@ def opts(**kw):
                                 fresh=10, replays=10000, seed=19, until=None, workers=2,
                                 config="trader/config.json", date=None, now=None, offline=None,
                                 tm_offline=None, write=None, json=False,
-                                no_volume=True, min_rvol=None, volume_lookback=20)
+                                no_volume=True, min_rvol=None, volume_lookback=20, no_candle=True)
     for k, v in kw.items():
         setattr(a, k, v)
     return a
@@ -256,6 +256,97 @@ class Volume(unittest.TestCase):
         rows, fake, loader, calls = self.rows_and_fake()
         rank.rank(rows, opts(no_volume=True), fake, loader)
         self.assertEqual(calls, [])
+
+
+def bar(o, h, l, c, v=100):
+    """A 5-minute bar with prices and volume."""
+    return {"o": o, "h": h, "l": l, "c": c, "v": v}
+
+
+class Candle(unittest.TestCase):
+    """The trigger bar's candle read (candles.py), on its own and in the ranker."""
+
+    def setUp(self):
+        self.c = rank.candles_module()
+
+    def test_shapes(self):
+        k = lambda b: self.c.shape(b)["kind"]
+        self.assertEqual(k(bar(100.0, 101.0, 99.9, 100.95)), "trend_bar")     # big green body
+        self.assertEqual(k(bar(100.5, 101.0, 99.0, 100.9)), "hammer")         # long lower wick
+        self.assertEqual(k(bar(99.5, 101.0, 99.0, 99.1)), "shooting_star")    # long upper wick
+        self.assertEqual(k(bar(100.0, 100.5, 99.55, 100.08)), "doji")
+        self.assertEqual(k(bar(100.0, 101.0, 99.9, 99.98)), "gravestone")
+        self.assertEqual(k(bar(100.0, 100.1, 99.0, 100.02)), "dragonfly")
+        self.assertEqual(k(bar(100.0, 100.6, 99.4, 100.2)), "spinning_top")
+
+    def test_a_doji_with_wicks_both_sides_is_not_a_gravestone(self):
+        # upper wick 55 %, lower 35 %: long-legged, not a gravestone
+        self.assertEqual(self.c.shape(bar(100.0, 100.6, 99.65, 100.05))["kind"], "long_legged")
+
+    def test_relation_and_engulfing(self):
+        prev = bar(101.0, 101.2, 100.0, 100.2)                     # red, real body
+        rel = self.c.relation(bar(100.1, 101.5, 99.9, 101.3), prev)
+        self.assertIn("outside bar", rel)
+        self.assertIn("bullish engulfing", rel)
+        self.assertEqual(self.c.relation(bar(100.5, 101.0, 100.2, 100.8), prev), ["inside bar"])
+
+    def test_no_engulfing_against_a_doji(self):
+        prev = bar(100.5, 101.0, 100.0, 100.52)                    # doji: no body to engulf
+        self.assertNotIn("bullish engulfing", self.c.relation(bar(100.0, 101.5, 99.9, 101.4), prev))
+
+    def test_structure(self):
+        up = [bar(100 + i, 101 + i, 99.5 + i, 100.8 + i) for i in range(6)]
+        self.assertEqual(self.c.structure(up)[0], "rising")
+        down = [bar(100 - i, 100.5 - i, 99 - i, 99.2 - i) for i in range(6)]
+        self.assertEqual(self.c.structure(down)[0], "falling")
+
+    def test_read_trigger_fit(self):
+        day = {7: bar(100.0, 100.4, 99.8, 100.1), 8: bar(100.1, 101.0, 100.0, 100.95)}
+        r = self.c.read_trigger(day, 8)
+        self.assertEqual((r["kind"], r["fit"]), ("trend_bar", "strong"))
+        day[8] = bar(100.3, 101.0, 100.0, 100.1)                   # closed near the low
+        self.assertEqual(self.c.read_trigger(day, 8)["fit"], "weak")
+        self.assertIsNone(self.c.read_trigger({8: {"v": 5}}, 8))   # volume only: no read
+
+    def test_ranked_rows_carry_the_candle_from_the_same_fetch(self):
+        rows = [row("AAA", "vwap", 100.0, 99.0)]
+        fake = FakeRunner(rows, {"AAA": tm_doc(0.4, 0.4, 0.1)})
+        days = sessions({8: 150}, {8: 100})
+        days["2026-10-19"][7] = bar(100.0, 100.4, 99.8, 100.1, 100)
+        days["2026-10-19"][8] = bar(100.1, 101.0, 100.0, 100.95, 150)
+        calls = []
+
+        def loader(sym, a):
+            calls.append(sym)
+            return days
+        ranked, left = rank.rank(rows, opts(no_volume=False, no_candle=False), fake, loader)
+        self.assertEqual(calls, ["AAA"])                           # one fetch for both reads
+        self.assertEqual(ranked[0]["candle"], "trend_bar")
+        self.assertEqual(ranked[0]["candle_fit"], "strong")
+        self.assertEqual(ranked[0]["rvol"], 1.5)
+
+    def test_candle_without_volume_still_fetches_once(self):
+        rows = [row("AAA", "vwap", 100.0, 99.0)]
+        fake = FakeRunner(rows, {"AAA": tm_doc(0.4, 0.4, 0.1)})
+        calls = []
+
+        def loader(sym, a):
+            calls.append(sym)
+            return {"2026-10-19": {8: bar(100.3, 101.0, 100.0, 100.1)}}
+        ranked, left = rank.rank(rows, opts(no_volume=True, no_candle=False), fake, loader)
+        self.assertEqual(calls, ["AAA"])
+        self.assertIsNone(ranked[0]["rvol"])
+        self.assertEqual(ranked[0]["candle_fit"], "weak")
+
+    def test_report_lists_the_candles_and_weak_ones(self):
+        c = self.c.read_trigger({7: bar(100.0, 100.4, 99.8, 100.1), 8: bar(100.3, 101.0, 100.0, 100.1)}, 8)
+        r = rank.rank_row(row("AAA", "vwap", 100.0, 99.0),
+                          {"entry": 100.0, "stop": 99.0, "target": 102.0, "risk_per_share": 1.0},
+                          tm_doc(0.45, 0.45, 0.35), None, None, c, None)
+        text = "\n".join(rank.report({"as_of": "2026-10-19 10:17", "tickers": 1, "fresh": 1, "replays": 10000,
+                                       "until": "15:55", "ranked": [r], "left_out": [], "fresh_minutes": 10}, 10))
+        self.assertIn("Trigger bar candles", text)
+        self.assertIn("Weak trigger candle: AAA vwap", text)
 
 
 class Report(unittest.TestCase):
