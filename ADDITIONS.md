@@ -182,6 +182,13 @@ skips the check, `--volume-lookback N` changes the 20 sessions. The bars come
 from the Time Machine's own fetch (`fetch_chart`, `parse_bars`), one request
 a ticker, shared across that ticker's setups.
 
+Bad volume bars: Yahoo's free 5-minute bars sometimes carry a volume 10x to
+100x too big. A bar over 10x its session's median bar (the 9:30 bar excepted)
+is now treated as a data error: it is left out of the baseline and of both
+day sums, the row's volume gains `dropped` (how many were left out), and a bad
+trigger bar is not read at all (the row says why). Before this, one such bar
+made the day RVOL read 3x to 14x on a normal day.
+
 Candle read (`trader-timemachine/candles.py`, new): from the same cached
 bars, the trigger bar's candle shape, body and wick sizes, close location,
 its relation to the bar before (inside, outside, engulfing) and the
@@ -191,10 +198,31 @@ read); the report lists them under the table and names the weak ones. Shown,
 not ranked on. `--no-candle` skips it. `python3 candles.py SPY` prints the
 last 3 completed bars of the day.
 
-`tests/test_rank.py` (36 tests) checks the edge, the ticker lists, the
+`tests/test_rank.py` (39 tests) checks the edge, the ticker lists, the
 ranking order, the left-out reasons, the report and the volume check
 (trigger slot, bar and day RVOL, the lookback, `--min-rvol`, one fetch a
-ticker, a failed fetch) and the candle read (shapes, engulfing, structure,
+ticker, a failed fetch, bad bars left out, a bad trigger bar) and the candle read (shapes, engulfing, structure,
 the fit, one fetch for volume and candle, the report), with a fake runner and a fake bar loader, so it
 needs no network.
+
+## The candle-close loop helpers
+
+Two scripts and a write-up for running a check after every 5-minute bar
+closes, built and used on a full SPY session (Fri Dec 11, 2026):
+
+- `trader-timemachine/poc.py`: the day's volume profile from Yahoo's 1-minute
+  bars. Prints the POC (point of control, the busiest price), the value area
+  (the 70% of volume around it) and the three busiest bins, so a tie between
+  two prices shows. Bars over 20x the median minute are dropped as data errors.
+  `python3 poc.py SPY NVDA`.
+- `trader-timemachine/watch.py`: the last 3 completed 5-minute bars with their
+  volume and RVOL, the day RVOL, and the bar still forming. Bad bars (same rule
+  as the ranker) are marked BAD DATA and left out. `python3 watch.py SPY`.
+- `trader-timemachine/LOOP.md`: how to schedule the check (one single-run job
+  for each check time, not a chain or a recurring job), the steps of one
+  check, the POC rules, and what the test day showed.
+
+`tests/test_loop.py` (10 tests) checks the bin size, how volume is spread over
+the bins, the POC, the value area, the outlier rule, the bad-bar rule, the
+baseline and the printed lines, offline.
 

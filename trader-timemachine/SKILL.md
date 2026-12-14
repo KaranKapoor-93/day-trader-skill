@@ -125,6 +125,12 @@ best plans first. It calls the pack's own tools, one after the other:
    third, "weak" when it leans bearish or closed in the bottom third, else
    "mixed". Shown under the table, not ranked on; `--no-candle` skips it.
    `python3 candles.py SPY` prints today's last 3 completed bars on its own.
+   A volume bar over 10x its session's median bar is a data error: it is left
+   out of the RVOL, and a bad trigger bar is not read.
+
+For a check after every 5-minute bar closes, see `LOOP.md`: it uses
+`watch.py` (each bar's RVOL), `poc.py` (the POC and value area) and
+`candles.py`.
 5. The ranking: the edge, best first. The edge is the target's share of the
    replays that hit one side, target / (target + stop), minus the share that
    breaks even at the plan's R (33.3 % at 2R). Ties go to the higher

@@ -76,6 +76,8 @@ CANDLES = os.path.join(HERE, "candles.py")
 VOLUME_LOOKBACK = 20   # past sessions in the volume baseline
 CONFIRMED = 1.2        # trigger bar RVOL at or above this reads "confirmed"
 THIN = 0.8             # under this reads "thin"
+BAD_X = 10             # a bar over this multiple of its session's median bar is a data error
+BAD_MIN_BARS = 6       # need at least this many bars in a session to judge a median
 NOTE = ("A replay built from the stock's own last 60 days is not a prediction, and a rank is not a "
         "recommendation. Nothing was placed.")
 
@@ -270,6 +272,23 @@ def trigger_slot(trigger_time):
     return start // 5 if start >= 0 else None
 
 
+def bad_slots(session, x=BAD_X):
+    """Slots whose volume is a data error: over `x` times the session's median bar.
+
+    Yahoo's free 5-minute bars sometimes carry a volume 10x to 100x too big (a 139M-share
+    5-minute NVDA bar, a 2M-share SPY bar between 0.3M neighbours). Left in, one such bar
+    makes a quiet trigger read "confirmed" and inflates the day's RVOL to 3x or more.
+    The 9:30 bar (slot 0) is busy by nature and is never flagged. Returns a set of slots."""
+    vols = sorted(b["v"] for s, b in session.items() if s != 0 and b.get("v"))
+    if len(vols) < BAD_MIN_BARS:
+        return set()
+    mid = len(vols) // 2
+    med = vols[mid] if len(vols) % 2 else (vols[mid - 1] + vols[mid]) / 2.0
+    if med <= 0:
+        return set()
+    return {s for s, b in session.items() if s != 0 and b.get("v", 0) > x * med}
+
+
 def rvol(days, date, slot, lookback=VOLUME_LOOKBACK):
     """Relative volume of one bar, from {date: {slot: bar}}.
 
@@ -277,24 +296,31 @@ def rvol(days, date, slot, lookback=VOLUME_LOOKBACK):
               `lookback` sessions before `date` that have that slot.
     day_rvol: the day's volume up to and including that bar / the same sessions'
               average volume over the same slots.
+    Bad bars (see bad_slots) are left out of the baseline and of both day sums; the
+    count left out is returned as "dropped". A bad trigger bar itself returns None.
     Returns a dict, or None when the bar or the baseline is missing."""
     today = days.get(date) or {}
     bar = today.get(slot)
-    if bar is None:
+    bad_today = bad_slots(today)
+    if bar is None or slot in bad_today:
         return None
     past = [d for d in sorted(days) if d < date][-lookback:]
-    same = [days[d][slot]["v"] for d in past if slot in days[d]]
+    bad = {d: bad_slots(days[d]) for d in past}
+    same = [days[d][slot]["v"] for d in past if slot in days[d] and slot not in bad[d]]
     if not same or sum(same) <= 0:
         return None
     avg = float(sum(same)) / len(same)
     # The day so far: slots 0..slot, summed today and averaged across the past sessions
-    cum_today = sum(b["v"] for s, b in today.items() if s <= slot)
-    cum_past = [sum(b["v"] for s, b in days[d].items() if s <= slot) for d in past]
+    cum_today = sum(b["v"] for s, b in today.items() if s <= slot and s not in bad_today)
+    cum_past = [sum(b["v"] for s, b in days[d].items() if s <= slot and s not in bad[d])
+                for d in past]
+    dropped = sum(1 for s in bad_today if s <= slot) + sum(
+        1 for d in past for s in bad[d] if s <= slot)
     cum_avg = float(sum(cum_past)) / len(cum_past) if cum_past else 0.0
     bar_x = bar["v"] / avg
     return {"bar_volume": int(bar["v"]), "slot_avg": int(round(avg)), "rvol": round(bar_x, 2),
             "day_rvol": round(cum_today / cum_avg, 2) if cum_avg > 0 else None,
-            "sessions": len(same), "read": volume_read(bar_x)}
+            "sessions": len(same), "dropped": dropped, "read": volume_read(bar_x)}
 
 
 def volume_read(x):
@@ -331,6 +357,9 @@ class VolumeCache(object):
         days, err = self.days(row["symbol"])
         if days is None:
             return None, err
+        if slot in bad_slots(days.get(date) or {}):
+            return None, ("the trigger bar's volume looks like a data error (over %dx the "
+                          "session's median bar), so its RVOL was not read" % BAD_X)
         v = rvol(days, date, slot, getattr(self.a, "volume_lookback", VOLUME_LOOKBACK))
         if v is None:
             return None, "no volume for the trigger bar or its baseline"

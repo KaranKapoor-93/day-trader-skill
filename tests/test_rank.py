@@ -197,6 +197,39 @@ class Volume(unittest.TestCase):
         self.assertEqual(rank.volume_read(1.0), "normal")
         self.assertEqual(rank.volume_read(0.79), "thin")
 
+    def test_bad_slots_flags_a_bar_far_over_the_median(self):
+        # nine quiet bars of 100 and one 5,000 bar: the 5,000 bar is a data error
+        session = dict((s, {"v": 100}) for s in range(10))
+        session[7] = {"v": 5000}
+        self.assertEqual(rank.bad_slots(session), {7})
+        session[0] = {"v": 5000}                          # the 9:30 bar is never flagged
+        self.assertEqual(rank.bad_slots(session), {7})
+        self.assertEqual(rank.bad_slots({1: {"v": 100}, 2: {"v": 9000}}), set())  # too few bars
+
+    def test_bad_bars_are_left_out_of_rvol(self):
+        quiet = dict((s, 100) for s in range(10))
+        spiky = dict(quiet)
+        spiky[3] = 10000                                  # a bad bar before the trigger
+        v = rank.rvol(sessions(spiky, quiet), "2026-10-19", 8)
+        self.assertEqual(v["rvol"], 1.0)
+        self.assertAlmostEqual(v["day_rvol"], 800 / 900.0, places=2)
+        self.assertEqual(v["dropped"], 1)
+        # a bad bar in every past session's baseline is left out too
+        v = rank.rvol(sessions(quiet, spiky), "2026-10-19", 3)
+        self.assertIsNone(v)                              # no clean baseline for slot 3
+        self.assertEqual(rank.rvol(sessions(quiet, spiky), "2026-10-19", 4)["rvol"], 1.0)
+
+    def test_a_bad_trigger_bar_is_not_read(self):
+        quiet = dict((s, 100) for s in range(10))
+        spiky = dict(quiet)
+        spiky[5] = 10000
+        days = sessions(spiky, quiet)
+        self.assertIsNone(rank.rvol(days, "2026-10-19", 5))
+        cache = rank.VolumeCache(opts(), loader=lambda sym, a: days)
+        vol, why = cache.check({"symbol": "AAA", "trigger_time": "10:00 AM"}, "2026-10-19")
+        self.assertIsNone(vol)
+        self.assertIn("data error", why)
+
     def test_missing_bar_or_baseline(self):
         self.assertIsNone(rank.rvol(sessions({0: 100}, {0: 100}), "2026-10-19", 5))
         self.assertIsNone(rank.rvol({"2026-10-19": {0: {"v": 5}}}, "2026-10-19", 0))
